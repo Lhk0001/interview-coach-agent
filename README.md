@@ -68,7 +68,8 @@ interview-coach-agent/
 ├── docs/
 │   ├── architecture.md         # 架构、状态机、数据模型、提示词设计
 │   ├── api.md                  # 接口文档与示例
-│   └── code-walkthrough.md     # 代码讲解：模块职责、请求链路、二次开发与调试
+│   ├── code-walkthrough.md     # 代码讲解：模块职责、请求链路、二次开发与调试
+│   └── requirements.md         # 需求清单与状态追踪（各版本功能、状态、对应提交）
 ├── .github/workflows/ci.yml    # CI：uv sync + ruff + pytest + 冒烟 + 前端构建
 ├── .env.example                # 大模型与数据库配置样例
 ├── .python-version             # Python 版本约束（3.11）
@@ -279,6 +280,7 @@ $env:LOG_FORMAT="json"; $env:LOG_LEVEL="DEBUG"; uv run uvicorn backend.main:app 
 - [架构设计](docs/architecture.md)：模块职责、状态机、MySQL 数据模型、提示词与评分设计、测试策略
 - [API 文档](docs/api.md)：接口列表、请求/响应示例、错误约定
 - [代码讲解](docs/code-walkthrough.md)：逐模块代码导读、请求链路、设计取舍、二次开发指引与调试方法
+- [需求清单](docs/requirements.md)：功能需求列表、实现状态与对应提交
 - [更新日志](CHANGELOG.md)
 
 ## 后续规划（P1）
