@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import main
+
+LONG_ANSWER = (
+    "在项目中，我负责检索链路优化：首先用 BGE-M3 替换原有向量模型，使召回率从 72% 提升到 89%；"
+    "其次引入重排序模型，Top5 命中率提升 12%；最后通过问题改写降低无答案比例，"
+    "最终首答准确率提升了 15%，响应耗时控制在 1.2 秒内。"
+)
+
+
+@pytest.fixture()
+def client(isolated_env, monkeypatch):
+    monkeypatch.setattr(main, "_agent", None)
+    with TestClient(main.app) as test_client:
+        yield test_client
+
+
+def test_health_and_presets(client):
+    health = client.get("/api/health").json()
+    assert health["status"] == "ok"
+    assert health["mode"] == "mock"
+    assert health["version"] == "0.1.0"
+
+    presets = client.get("/api/presets").json()
+    assert presets["roles"]
+    assert presets["dimensions"] == ["专业准确性", "逻辑结构", "实践深度", "表达沟通", "岗位匹配"]
+    assert presets["max_questions"] == {"min": 3, "max": 10, "default": 5}
+
+
+def test_interview_api_flow(client):
+    created = client.post(
+        "/api/sessions",
+        json={
+            "job_role": "产品经理",
+            "level": "中级",
+            "interview_type": "行为面",
+            "difficulty": "中等",
+            "max_questions": 3,
+        },
+    )
+    assert created.status_code == 201
+    sid = created.json()["session"]["id"]
+
+    res = client.post(f"/api/sessions/{sid}/answer", json={"content": "短回答"})
+    assert res.status_code == 200
+    assert res.json()["action"] == "followup"
+
+    res = client.post(f"/api/sessions/{sid}/answer", json={"content": LONG_ANSWER})
+    assert res.status_code == 200
+    assert res.json()["action"] == "next"
+
+    res = client.post(f"/api/sessions/{sid}/hint")
+    assert res.status_code == 200 and res.json()["hint"]
+
+    res = client.post(f"/api/sessions/{sid}/skip")  # 第 2 题 -> 第 3 题
+    assert res.json()["action"] == "next"
+    res = client.post(f"/api/sessions/{sid}/skip")  # 第 3 题 -> 结束
+    assert res.json()["action"] == "finished"
+    detail = res.json()["detail"]
+    assert detail["session"]["status"] == "finished"
+    assert detail["report"]
+
+    listed = client.get("/api/sessions").json()["sessions"]
+    assert [item["id"] for item in listed] == [sid]
+    assert client.get(f"/api/sessions/{sid}").status_code == 200
+
+    assert client.delete(f"/api/sessions/{sid}").status_code == 200
+    assert client.get(f"/api/sessions/{sid}").status_code == 404
+    assert client.delete(f"/api/sessions/{sid}").status_code == 404
+
+
+def test_api_validation_errors(client):
+    assert client.post("/api/sessions", json={"job_role": "   "}).status_code == 400
+    assert client.post("/api/sessions/not-exist/answer", json={"content": "x"}).status_code == 404
+    assert client.post("/api/sessions/not-exist/hint").status_code == 404
+
+    sid = client.post("/api/sessions", json={}).json()["session"]["id"]
+    assert client.post(f"/api/sessions/{sid}/answer", json={"content": ""}).status_code == 422

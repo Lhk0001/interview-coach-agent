@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    container_name: interview-coach-agent
+    ports:
+      - "8100:8100"
+    environment:
+      LLM_MODE: ${LLM_MODE:-auto}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+    volumes:
+      - interview-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  interview-data:

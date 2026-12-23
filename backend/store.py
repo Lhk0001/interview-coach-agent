@@ -2,17 +2,13 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = Path(os.getenv("DATA_DIR") or (ROOT_DIR / "data"))
-DB_PATH = DATA_DIR / "interview.db"
+from . import config
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -96,8 +92,9 @@ def now() -> str:
 
 @contextmanager
 def _connect() -> Iterator[sqlite3.Connection]:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
+    # 每次连接时解析数据目录，便于测试通过 DATA_DIR 环境变量隔离
+    config.data_dir().mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.db_path()))
     conn.row_factory = sqlite3.Row
     try:
         yield conn

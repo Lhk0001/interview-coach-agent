@@ -2,32 +2,14 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
-try:
-    from dotenv import load_dotenv
-except ImportError:  # pragma: no cover
-    load_dotenv = None
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-ENV_FILE = ROOT_DIR / ".env"
-
-DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
-DEFAULT_MODEL = "deepseek-chat"
-MOCK_MODEL = "mock-interviewer"
+from . import config
 
 
 class LLMError(RuntimeError):
     """大模型调用异常。"""
-
-
-def load_env() -> None:
-    """加载项目根目录下的 .env（不覆盖已有环境变量）。"""
-    if load_dotenv is not None and ENV_FILE.exists():
-        load_dotenv(ENV_FILE, override=False)
 
 
 def parse_json(text: str) -> Dict[str, Any]:
@@ -40,7 +22,7 @@ def parse_json(text: str) -> Dict[str, Any]:
     except json.JSONDecodeError:
         start, end = raw.find("{"), raw.rfind("}")
         if start == -1 or end <= start:
-            raise LLMError(f"模型返回内容不是合法 JSON：{raw[:120]}")
+            raise LLMError(f"模型返回内容不是合法 JSON：{raw[:120]}") from None
         try:
             data = json.loads(raw[start : end + 1])
         except json.JSONDecodeError as exc:
@@ -56,13 +38,13 @@ class LLMClient:
     def __init__(
         self,
         api_key: str = "",
-        base_url: str = DEFAULT_BASE_URL,
-        model: str = DEFAULT_MODEL,
+        base_url: str = config.DEFAULT_BASE_URL,
+        model: str = config.DEFAULT_MODEL,
         timeout: float = 60.0,
     ) -> None:
         self.api_key = (api_key or "").strip()
-        self.base_url = (base_url or DEFAULT_BASE_URL).strip()
-        self.model = (model or DEFAULT_MODEL).strip()
+        self.base_url = (base_url or config.DEFAULT_BASE_URL).strip()
+        self.model = (model or config.DEFAULT_MODEL).strip()
         self.timeout = timeout
         self._client = None
         if self.api_key:
@@ -114,12 +96,10 @@ class LLMClient:
 
 
 def build_llm() -> LLMClient:
-    """根据环境变量构造客户端。LLM_MODE=mock 可强制使用 Mock 模式。"""
-    load_env()
-    api_key = (os.getenv("LLM_API_KEY") or "").strip()
-    base_url = (os.getenv("LLM_BASE_URL") or DEFAULT_BASE_URL).strip()
-    model = (os.getenv("LLM_MODEL") or DEFAULT_MODEL).strip()
-    mode = (os.getenv("LLM_MODE") or "auto").strip().lower()
-    if mode == "mock" or not api_key or api_key.startswith("sk-xxx") or api_key.startswith("your-"):
-        return LLMClient(api_key="", base_url=base_url, model=MOCK_MODEL)
-    return LLMClient(api_key=api_key, base_url=base_url, model=model)
+    """根据配置构造客户端。LLM_MODE=mock 可强制使用 Mock 模式。"""
+    settings = config.llm_settings()
+    return LLMClient(
+        api_key=str(settings["api_key"]),
+        base_url=str(settings["base_url"]),
+        model=str(settings["model"]),
+    )

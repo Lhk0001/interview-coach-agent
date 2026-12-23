@@ -1,0 +1,21 @@
+[project]
+name = "interview-coach-agent"
+version = "0.1.0"
+description = "AI 面试陪练 Agent：模拟面试官提问、追问、逐题评估与复盘报告（FastAPI + Vue3）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Lhk0001" }]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+exclude = [".venv", "frontend", "data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = ["E501"]

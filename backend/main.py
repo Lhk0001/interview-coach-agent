@@ -2,21 +2,17 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
 
-from . import prompts, store
+from . import config, prompts, store
 from .agent import AgentError, InterviewAgent
 from .llm import build_llm
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
+from .schemas import AnswerIn, SessionCreate
 
 
 @asynccontextmanager
@@ -25,7 +21,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="面试陪练 Agent", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title=config.APP_NAME, version=config.APP_VERSION, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -54,23 +50,6 @@ def _run(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
-# ------------------------------ 请求模型 ------------------------------
-
-
-class SessionCreate(BaseModel):
-    job_role: str = Field(default="AI应用开发工程师", max_length=50)
-    level: str = "中级"
-    interview_type: str = "综合面"
-    difficulty: str = "中等"
-    max_questions: int = Field(default=5, ge=3, le=10)
-    resume_text: str = Field(default="", max_length=8000)
-    jd_text: str = Field(default="", max_length=6000)
-
-
-class AnswerIn(BaseModel):
-    content: str = Field(min_length=1, max_length=8000)
-
-
 # ------------------------------ 接口路由 ------------------------------
 
 
@@ -81,6 +60,7 @@ def health() -> Dict[str, Any]:
         "status": "ok",
         "mode": "mock" if agent.llm.mock else "api",
         "model": agent.llm.model,
+        "version": config.APP_VERSION,
     }
 
 
@@ -152,19 +132,28 @@ def finish(session_id: str) -> Dict[str, Any]:
 
 @app.get("/")
 def index() -> Any:
-    if FRONTEND_DIST.exists():
-        return FileResponse(FRONTEND_DIST / "index.html")
+    if config.FRONTEND_DIST.exists():
+        return FileResponse(config.FRONTEND_DIST / "index.html")
     return {
         "message": "面试陪练 Agent 后端已启动。开发模式请访问前端 http://localhost:5173",
         "docs": "/docs",
     }
 
 
-if FRONTEND_DIST.exists():
-    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
+if config.FRONTEND_DIST.exists():
+    app.mount(
+        "/",
+        StaticFiles(directory=str(config.FRONTEND_DIST), html=True),
+        name="frontend",
+    )
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("backend.main:app", host="127.0.0.1", port=8100, reload=False)
+    uvicorn.run(
+        "backend.main:app",
+        host=config.app_host(),
+        port=config.app_port(),
+        reload=False,
+    )
