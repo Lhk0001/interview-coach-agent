@@ -434,6 +434,93 @@ def rename_session(
     return {"session": updated}
 
 
+def _build_report_markdown(session: Dict[str, Any], report: Dict[str, Any]) -> str:
+    """把复盘报告渲染为 Markdown 文本，用于导出下载。"""
+    dims = report.get("dimensions") or {}
+    strengths = report.get("strengths") or []
+    weaknesses = report.get("weaknesses") or []
+    suggestions = report.get("suggestions") or []
+    summaries = report.get("question_summaries") or []
+
+    lines = [
+        "# 面试复盘报告",
+        "",
+        "> 岗位：{}　级别：{}　类型：{}　难度：{}".format(
+            session.get("job_role", ""),
+            session.get("level", ""),
+            session.get("interview_type", ""),
+            session.get("difficulty", ""),
+        ),
+        "> 题量：{} 题　生成时间：{}".format(
+            session.get("max_questions", ""), report.get("created_at", "")
+        ),
+        "",
+        "## 综合得分",
+        "",
+        f"**{report.get('overall_score', 0)} 分**",
+        "",
+        "## 总结",
+        "",
+        str(report.get("summary") or ""),
+        "",
+        "## 维度评分",
+        "",
+        "| 维度 | 均分 |",
+        "| --- | ---: |",
+    ]
+    for name, score in dims.items():
+        lines.append(f"| {name} | {score} |")
+
+    lines += ["", "## 核心优势", ""]
+    if strengths:
+        lines.extend(f"- {item}" for item in strengths)
+    else:
+        lines.append("- 无")
+
+    lines += ["", "## 主要不足", ""]
+    if weaknesses:
+        lines.extend(f"- {item}" for item in weaknesses)
+    else:
+        lines.append("- 无")
+
+    lines += ["", "## 改进建议", ""]
+    if suggestions:
+        for index, item in enumerate(suggestions, 1):
+            lines.append(f"{index}. {item}")
+    else:
+        lines.append("（暂无）")
+
+    lines += ["", "## 逐题回顾", ""]
+    if summaries:
+        for item in summaries:
+            lines.append(f"### 第 {item.get('index', '')} 题：{item.get('question', '')}")
+            lines.append("")
+            lines.append(f"- 得分：{item.get('score', 0)}")
+            lines.append(f"- 点评：{item.get('comment', '')}")
+            lines.append("")
+    else:
+        lines.append("（暂无逐题记录）")
+    return "\n".join(lines)
+
+
+@app.get("/api/sessions/{session_id}/report/export")
+def export_report(session_id: str, user: CurrentUser) -> Response:
+    """导出复盘报告为 Markdown 文件（附件下载）。"""
+    detail = store.get_session_detail(session_id, user["id"])
+    if not detail:
+        raise HTTPException(status_code=404, detail="会话不存在或已被删除")
+    report = detail["report"]
+    if not report:
+        raise HTTPException(status_code=404, detail="该会话尚未生成复盘报告")
+    markdown = _build_report_markdown(detail["session"], report)
+    filename = f"interview-report-{session_id}.md"
+    return Response(
+        content=markdown,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.post("/api/sessions/{session_id}/answer")
 def answer(session_id: str, payload: AnswerIn, user: CurrentUser) -> Dict[str, Any]:
     user_id = user["id"]

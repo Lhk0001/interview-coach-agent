@@ -88,6 +88,31 @@ def test_rename_session(client):
     assert client.patch("/api/sessions/not-exist", json={"title": "x"}).status_code == 404
 
 
+def test_export_report_markdown(client):
+    created = client.post("/api/sessions", json={"job_role": "后端工程师", "max_questions": 3})
+    sid = created.json()["session"]["id"]
+
+    # 尚未生成报告时导出返回 404
+    assert client.get(f"/api/sessions/{sid}/report/export").status_code == 404
+
+    # 完成面试（跳过 3 题）
+    for _ in range(3):
+        client.post(f"/api/sessions/{sid}/skip")
+
+    res = client.get(f"/api/sessions/{sid}/report/export")
+    assert res.status_code == 200
+    assert "text/markdown" in res.headers["content-type"]
+    assert "attachment" in res.headers["content-disposition"]
+    body = res.text
+    assert "# 面试复盘报告" in body
+    assert "综合得分" in body
+    assert "维度评分" in body
+    assert "逐题回顾" in body
+
+    # 不存在的会话
+    assert client.get("/api/sessions/not-exist/report/export").status_code == 404
+
+
 def test_api_validation_errors(client):
     assert client.post("/api/sessions", json={"job_role": "   "}).status_code == 400
     assert client.post("/api/sessions/not-exist/answer", json={"content": "x"}).status_code == 404

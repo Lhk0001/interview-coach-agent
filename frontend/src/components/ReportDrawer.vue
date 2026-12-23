@@ -128,6 +128,14 @@ function barClass(value) {
       </div>
 
       <footer class="drawer-foot">
+        <a
+          class="btn btn-ghost"
+          :href="`/api/sessions/${session.id}/report/export`"
+          download
+          aria-label="导出 Markdown 报告"
+        >
+          导出 Markdown
+        </a>
         <button type="button" class="btn btn-ghost" @click="$emit('close')">关闭</button>
         <button type="button" class="btn btn-primary" @click="$emit('restart')">再来一场</button>
       </footer>
