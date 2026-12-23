@@ -1,0 +1,89 @@
+# 生产 / 云服务器部署编排：Caddy（HTTPS 反向代理） + app + mysql
+#
+# 用法（项目根目录）：
+#   cp .env.production.example .env   # 按注释填写域名与数据库密码
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# 与本地开发用 docker-compose.yml 的区别：
+#   - 只有 Caddy 暴露 80/443，app(8100) 与 mysql(3306) 均不对外映射端口
+#   - Caddy 按 SITE_ADDRESS 自动申请 / 续期 HTTPS 证书，并关闭 SSE 响应缓冲
+#   - 登录 Cookie 默认 Secure（COOKIE_SECURE=true），日志默认 JSON 格式
+#   - 数据库密码从 .env 注入，不再使用 interview/interview 弱口令
+name: interview-coach-prod
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: interview-coach-mysql
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 中设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: interview_coach
+      MYSQL_USER: interview
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 中设置 MYSQL_PASSWORD}
+      TZ: Asia/Shanghai
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./scripts/mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
+
+  app:
+    build: .
+    container_name: interview-coach-agent
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8100
+      # 注意：MYSQL_PASSWORD 请使用字母数字组合（或自行 URL 编码），避免 @ : / ? # % 等字符破坏连接串
+      DATABASE_URL: mysql+pymysql://interview:${MYSQL_PASSWORD}@mysql:3306/interview_coach?charset=utf8mb4
+      LLM_MODE: ${LLM_MODE:-auto}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_FILE: ${LOG_FILE:-/app/logs/app.log}
+      LOG_MAX_BYTES: ${LOG_MAX_BYTES:-10485760}
+      LOG_BACKUP_COUNT: ${LOG_BACKUP_COUNT:-5}
+      LLM_CONFIG_DIR: ${LLM_CONFIG_DIR:-/app/data/users}
+    volumes:
+      - app-logs:/app/logs
+      - app-data:/app/data
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: interview-coach-caddy
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      # 有域名：如 interview.example.com（自动 HTTPS）；纯 IP 临时测试：:80
+      SITE_ADDRESS: ${SITE_ADDRESS:?请在 .env 中设置 SITE_ADDRESS（域名；纯 IP 临时测试填 :80）}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  mysql-data:
+  app-logs:
+  app-data:
+  caddy-data:
+  caddy-config:

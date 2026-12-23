@@ -33,7 +33,7 @@
 | 前端 | Vue 3（`<script setup>`）· Vite 5 · 原生 CSS |
 | 测试与质量 | pytest · ruff · 端到端冒烟脚本 · GitHub Actions（uv + MySQL service） |
 | 日志 | Python 标准库 logging（text / JSON、请求 ID、轮转文件） |
-| 部署 | `run.bat` 一键启动 · Docker 多阶段构建 · docker-compose（app + mysql） |
+| 部署 | `run.bat` 一键启动 · Docker 多阶段构建 · docker-compose（app + mysql）· `docker-compose.prod.yml`（Caddy 自动 HTTPS 生产编排，见 [docs/deployment.md](docs/deployment.md)） |
 
 ## 目录结构
 
@@ -69,14 +69,18 @@ interview-coach-agent/
 │   ├── architecture.md         # 架构、状态机、数据模型、提示词设计
 │   ├── api.md                  # 接口文档与示例
 │   ├── code-walkthrough.md     # 代码讲解：模块职责、请求链路、二次开发与调试
+│   ├── deployment.md           # 云服务器 / 生产部署指南（Caddy + HTTPS + 备份 + 排障）
 │   └── requirements.md         # 需求清单与状态追踪（各版本功能、状态、对应提交）
+├── deploy/
+│   └── Caddyfile               # 生产环境 Caddy 反代配置（自动 HTTPS、SSE 不缓冲）
 ├── .github/workflows/ci.yml    # CI：uv sync + ruff + pytest + 冒烟 + 前端构建
-├── .env.example                # 大模型与数据库配置样例
+├── .env.example                # 大模型与数据库配置样例（本地 / compose）
+├── .env.production.example     # 生产部署环境变量样例（docker-compose.prod.yml）
 ├── .python-version             # Python 版本约束（3.11）
 ├── pyproject.toml              # 项目元数据 + 依赖（含 dev 分组）+ pytest / ruff 配置
 ├── uv.lock                     # 锁文件（保证依赖可复现）
 ├── .editorconfig / .gitattributes / .gitignore / .dockerignore
-├── Dockerfile / docker-compose.yml
+├── Dockerfile / docker-compose.yml / docker-compose.prod.yml
 ├── run.bat                     # Windows 一键启动
 ├── CHANGELOG.md
 └── LICENSE
@@ -155,6 +159,17 @@ docker compose up -d --build
 ```
 
 `docker-compose.yml` 包含两个服务：`mysql`（MySQL 8.0，数据持久化到命名卷 `mysql-data`，初始化脚本自动建 `interview_coach` 与测试库）和 `app`（多阶段构建：Node 构建前端 → Python 镜像内通过 `uv sync --frozen --no-dev` 安装运行依赖 → 托管前端产物，等待 mysql 健康后启动）。
+
+### 云服务器部署（生产）
+
+单机部署到 Linux 云服务器的完整步骤（域名解析、Docker、HTTPS、备份、排障、安全清单）见 **[docs/deployment.md](docs/deployment.md)**。最简流程：
+
+```bash
+cp .env.production.example .env    # 填写 SITE_ADDRESS（域名）与两个随机数据库密码
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+生产编排 `docker-compose.prod.yml` 额外包含 Caddy 反向代理（自动申请 HTTPS 证书，只有 80/443 对外暴露，app 与 mysql 仅走 Docker 内网），登录 Cookie 默认 `Secure`，日志默认 JSON 格式。
 
 ## 账号与登录隔离
 
@@ -279,6 +294,7 @@ $env:LOG_FORMAT="json"; $env:LOG_LEVEL="DEBUG"; uv run uvicorn backend.main:app 
 
 - [架构设计](docs/architecture.md)：模块职责、状态机、MySQL 数据模型、提示词与评分设计、测试策略
 - [API 文档](docs/api.md)：接口列表、请求/响应示例、错误约定
+- [部署指南](docs/deployment.md)：云服务器部署（Docker Compose + Caddy HTTPS）、备份恢复、升级、排障与安全清单
 - [代码讲解](docs/code-walkthrough.md)：逐模块代码导读、请求链路、设计取舍、二次开发指引与调试方法
 - [需求清单](docs/requirements.md)：功能需求列表、实现状态与对应提交
 - [更新日志](CHANGELOG.md)

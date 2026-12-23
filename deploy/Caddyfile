@@ -1,0 +1,18 @@
+# 生产环境 Caddy 站点配置（docker-compose.prod.yml 挂载到 /etc/caddy/Caddyfile）
+# SITE_ADDRESS 由 .env 注入：
+#   域名（如 interview.example.com）→ 自动申请 / 续期 Let's Encrypt 证书并强制 HTTPS
+#   :80 → 仅 HTTP（用于未绑定域名时通过 IP 临时验证）
+
+{$SITE_ADDRESS} {
+	# SSE 流式输出（面试官回复逐字返回）：关闭响应缓冲，避免整段回答被攒到最后才吐出
+	reverse_proxy app:8100 {
+		flush_interval -1
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+}
