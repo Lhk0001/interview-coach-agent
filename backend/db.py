@@ -1,6 +1,7 @@
 """数据库引擎与事务管理（MySQL 8 + SQLAlchemy 2.0）。"""
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
@@ -11,6 +12,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from . import config
 from .models import Base
+
+logger = logging.getLogger(__name__)
 
 _engine: Optional[Engine] = None
 _engine_url: Optional[str] = None
@@ -23,6 +26,10 @@ def get_engine() -> Engine:
     url = config.database_url()
     if _engine is None or _engine_url != url:
         if _engine is not None:
+            logger.info(
+                "DATABASE_URL 发生变化，重建数据库引擎",
+                extra={"database_url": _masked_url(url)},
+            )
             _engine.dispose()
         _engine = create_engine(
             url,
@@ -32,6 +39,7 @@ def get_engine() -> Engine:
         )
         _engine_url = url
         _session_factory = sessionmaker(bind=_engine, expire_on_commit=False, future=True)
+        logger.info("数据库引擎已创建", extra={"database_url": _masked_url(url)})
     return _engine
 
 
@@ -45,12 +53,17 @@ def reset_engine() -> None:
     _session_factory = None
 
 
-def safe_database_url() -> str:
-    """隐藏密码后的连接串，用于日志与报错提示。"""
+def _masked_url(url: str) -> str:
+    """隐藏连接串中的密码。"""
     try:
-        return make_url(config.database_url()).render_as_string(hide_password=True)
+        return make_url(url).render_as_string(hide_password=True)
     except Exception:
         return "<DATABASE_URL>"
+
+
+def safe_database_url() -> str:
+    """隐藏密码后的连接串，用于日志与报错提示。"""
+    return _masked_url(config.database_url())
 
 
 def ensure_database() -> bool:
@@ -72,8 +85,13 @@ def ensure_database() -> bool:
                     "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
                 )
             )
+        logger.debug("数据库已就绪", extra={"database": database})
         return True
-    except Exception:
+    except Exception as exc:
+        logger.debug(
+            "自动建库未成功，当前账号可能没有 CREATE DATABASE 权限",
+            extra={"database": database, "error": f"{type(exc).__name__}: {exc}"},
+        )
         return False
     finally:
         engine.dispose()
@@ -87,6 +105,13 @@ def init_db(*, drop_all: bool = False) -> None:
             Base.metadata.drop_all(bind=engine)
         Base.metadata.create_all(bind=engine)
     except OperationalError as exc:
+        logger.error(
+            "无法连接 MySQL",
+            extra={
+                "database_url": safe_database_url(),
+                "error": str(getattr(exc, "orig", exc)),
+            },
+        )
         raise RuntimeError(
             "无法连接 MySQL：请确认 MySQL 服务已启动且 DATABASE_URL 配置正确"
             f"（当前：{safe_database_url()}）。"
@@ -106,8 +131,12 @@ def session_scope() -> Iterator[Session]:
     try:
         yield session
         session.commit()
-    except Exception:
+    except Exception as exc:
         session.rollback()
+        logger.warning(
+            "数据库事务异常，已回滚",
+            extra={"error": f"{type(exc).__name__}: {exc}"},
+        )
         raise
     finally:
         session.close()

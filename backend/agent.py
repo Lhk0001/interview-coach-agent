@@ -1,11 +1,14 @@
 """面试陪练 Agent 核心：状态机编排、追问策略、评估与报告生成。"""
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import prompts, store
 from .llm import LLMClient, LLMError, build_llm
+
+logger = logging.getLogger(__name__)
 
 MAX_FOLLOWUPS = prompts.MAX_FOLLOWUPS
 
@@ -63,6 +66,18 @@ class InterviewAgent:
     def create_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = store.create_session(payload)
         sid = session["id"]
+        logger.info(
+            "创建面试会话",
+            extra={
+                "session_id": sid,
+                "job_role": session["job_role"],
+                "level": session["level"],
+                "interview_type": session["interview_type"],
+                "difficulty": session["difficulty"],
+                "max_questions": session["max_questions"],
+                "llm_mode": "mock" if self.llm.mock else "api",
+            },
+        )
         try:
             if self.llm.mock:
                 opening, question = self._mock_start(session)
@@ -79,11 +94,19 @@ class InterviewAgent:
                     raise LLMError("模型未返回第一道面试题")
         except LLMError as exc:
             store.delete_session(sid)
+            logger.error(
+                "生成开场失败，已回滚会话",
+                extra={"session_id": sid, "error": str(exc)},
+            )
             raise AgentError(f"生成开场失败：{exc}", 502) from exc
 
         store.add_message(sid, "interviewer", opening, "opening", 0)
         store.add_message(sid, "interviewer", question, "question", 1)
         store.update_session(sid, status="ongoing", current_index=1, followup_count=0)
+        logger.info(
+            "会话已开始",
+            extra={"session_id": sid, "current_index": 1, "followup_count": 0},
+        )
         return self._detail_or_error(sid)
 
     def answer(self, session_id: str, content: str) -> Dict[str, Any]:
@@ -112,12 +135,24 @@ class InterviewAgent:
                 )
         except LLMError as exc:
             store.delete_message(answer_msg["id"])
+            logger.error(
+                "评估失败，已回滚回答消息",
+                extra={"session_id": session_id, "question_index": q_index, "error": str(exc)},
+            )
             raise AgentError(f"评估失败：{exc}", 502) from exc
 
         # 追问资格二次校验：次数用尽或没有追问内容时强制进入下一题
         if evaluation["verdict"] == "followup" and (
             followups_used >= MAX_FOLLOWUPS or not evaluation["followup_question"]
         ):
+            logger.info(
+                "追问次数用尽或缺少追问内容，强制进入下一分支",
+                extra={
+                    "session_id": session_id,
+                    "question_index": q_index,
+                    "followups_used": followups_used,
+                },
+            )
             evaluation["verdict"] = "pass"
             evaluation["followup_question"] = ""
 
@@ -141,6 +176,18 @@ class InterviewAgent:
             store.update_session(session_id, current_index=next_index, followup_count=0)
             action = "next"
 
+        logger.info(
+            "回答已处理",
+            extra={
+                "session_id": session_id,
+                "question_index": q_index,
+                "score": evaluation["score"],
+                "verdict": evaluation["verdict"],
+                "action": action,
+                "followups_used": followups_used,
+                "llm_mode": "mock" if self.llm.mock else "api",
+            },
+        )
         return {
             "evaluation": record,
             "action": action,
@@ -170,6 +217,14 @@ class InterviewAgent:
             if not hint_text:
                 raise AgentError("模型未返回提示内容。", 502)
         msg = store.add_message(session_id, "system", hint_text, "hint", q_index)
+        logger.info(
+            "已生成答题提示",
+            extra={
+                "session_id": session_id,
+                "question_index": q_index,
+                "llm_mode": "mock" if self.llm.mock else "api",
+            },
+        )
         return {"hint": msg["content"], "detail": self._detail_or_error(session_id)}
 
     def skip_question(self, session_id: str) -> Dict[str, Any]:
@@ -187,14 +242,20 @@ class InterviewAgent:
             store.add_message(session_id, "interviewer", question, "question", next_index)
             store.update_session(session_id, current_index=next_index, followup_count=0)
             action = "next"
+        logger.info(
+            "已跳过当前题目",
+            extra={"session_id": session_id, "question_index": q_index, "action": action},
+        )
         return {"action": action, "detail": self._detail_or_error(session_id)}
 
     def finish(self, session_id: str) -> Dict[str, Any]:
         session = self._require_session(session_id)
         if session["status"] == "finished" and store.get_report(session_id):
+            logger.info("会话已结束，直接返回已有报告", extra={"session_id": session_id})
             return {"detail": self._detail_or_error(session_id)}
         if session["status"] == "created":
             raise AgentError("面试尚未开始，无法生成报告。")
+        logger.info("提前结束面试", extra={"session_id": session_id})
         self._finish(session_id)
         return {"detail": self._detail_or_error(session_id)}
 
@@ -386,6 +447,7 @@ class InterviewAgent:
             round(sum(float(e["score"]) for e in evals) / len(evals), 1) if evals else 0.0
         )
         if self.llm.mock or not evals:
+            source = "mock" if self.llm.mock else "local"
             report = self._mock_report(session, evals, dims, overall)
         else:
             try:
@@ -397,14 +459,30 @@ class InterviewAgent:
                     max_tokens=2000,
                 )
                 report = self._normalize_report(data, evals, dims, overall)
+                source = "llm"
             except LLMError as exc:
                 # 报告生成失败时的兜底，保证面试能正常收尾
                 report = self._mock_report(session, evals, dims, overall)
                 report["summary"] = (
                     f"{report['summary']}（说明：模型生成报告失败，已使用本地规则兜底：{exc}）"
                 )
+                source = "fallback"
+                logger.warning(
+                    "报告生成失败，已使用本地规则兜底",
+                    extra={"session_id": session_id, "error": str(exc)},
+                    exc_info=True,
+                )
         store.save_report(session_id, report)
         store.update_session(session_id, status="finished")
+        logger.info(
+            "复盘报告已生成",
+            extra={
+                "session_id": session_id,
+                "overall_score": report["overall_score"],
+                "evaluations": len(evals),
+                "source": source,
+            },
+        )
 
     @staticmethod
     def _aggregate_dimensions(evals: List[Dict[str, Any]]) -> Dict[str, float]:

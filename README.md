@@ -16,6 +16,7 @@
 - **辅助能力**：答题提示、跳过本题、提前结束、历史会话查看与删除
 - **双模式**：配置 Key 走真实模型；无 Key 自动 Mock，不消耗额度
 - **容错**：JSON 解析兜底、分数裁剪、追问次数二次校验、评估失败回滚消息、报告生成失败本地兜底
+- **日志与可观测性**：集中式日志配置、每条日志带请求 ID（`X-Request-ID`）、访问日志（状态码/耗时/会话 ID）、模型调用耗时与 token 统计、结构化 JSON 输出、按大小轮转的文件日志（不记录提示词正文与 API Key）
 
 ## 技术栈
 
@@ -27,6 +28,7 @@
 | 大模型 | OpenAI 兼容接口（DeepSeek / 通义千问 / OpenAI / 本地 Ollama） |
 | 前端 | Vue 3（`<script setup>`）· Vite 5 · 原生 CSS |
 | 测试与质量 | pytest · ruff · 端到端冒烟脚本 · GitHub Actions（uv + MySQL service） |
+| 日志 | Python 标准库 logging（text / JSON、请求 ID、轮转文件） |
 | 部署 | `run.bat` 一键启动 · Docker 多阶段构建 · docker-compose（app + mysql） |
 
 ## 目录结构
@@ -41,7 +43,8 @@ interview-coach-agent/
 │   ├── store.py                # 数据读写：会话 / 消息 / 评估 / 报告
 │   ├── db.py                   # SQLAlchemy 引擎、事务、建库建表
 │   ├── models.py               # ORM 模型（4 张 MySQL 表）
-│   ├── config.py               # 集中配置（路径 / 端口 / 数据库 / LLM）
+│   ├── config.py               # 集中配置（路径 / 端口 / 数据库 / LLM / 日志）
+│   ├── logging_config.py       # 日志系统：JSON/文本格式、请求 ID、轮转文件
 │   └── schemas.py              # 请求体模型
 ├── frontend/                   # Vue 3 + Vite 前端
 │   ├── src/
@@ -58,7 +61,8 @@ interview-coach-agent/
 │   └── mysql/init/01-init.sql  # MySQL 首次启动建库 / 授权脚本（供 docker compose 挂载）
 ├── docs/
 │   ├── architecture.md         # 架构、状态机、数据模型、提示词设计
-│   └── api.md                  # 接口文档与示例
+│   ├── api.md                  # 接口文档与示例
+│   └── code-walkthrough.md     # 代码讲解：模块职责、请求链路、二次开发与调试
 ├── .github/workflows/ci.yml    # CI：uv sync + ruff + pytest + 冒烟 + 前端构建
 ├── .env.example                # 大模型与数据库配置样例
 ├── .python-version             # Python 版本约束（3.11）
@@ -207,11 +211,32 @@ cd frontend; npm run build
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口地址 |
 | `LLM_MODEL` | `deepseek-chat` | 模型名 |
 | `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8100` | 后端监听地址与端口 |
+| `LOG_LEVEL` | `INFO` | 日志级别：`DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL` |
+| `LOG_FORMAT` | `text` | `text` 本地可读；`json` 单行 JSON（容器/日志采集推荐） |
+| `LOG_FILE` | `logs/app.log` | 日志文件路径（按大小轮转）；设为空串关闭文件输出 |
+| `LOG_MAX_BYTES` / `LOG_BACKUP_COUNT` | `10485760` / `5` | 单文件轮转阈值与保留份数 |
+
+## 日志与可观测性
+
+- 启动时自动初始化日志：默认同时输出到控制台与 `logs/app.log`（`RotatingFileHandler`，10MB × 5 份，中文 UTF-8）。
+- 每个 HTTP 请求分配/沿用 `X-Request-ID`（响应头回传），访问日志包含 `method/path/status/duration_ms/client/session_id`；`/api/health` 降为 DEBUG 避免刷屏。
+- 业务日志记录关键动作：创建会话、评估结果与分支（followup/next/finished）、提示/跳过/结束、报告来源（llm/mock/local/fallback）；模型调用记录耗时、字符数与 token 用量。
+- 异常分级：业务 4xx 记 WARNING、模型/服务端 5xx 记 ERROR（带堆栈），未捕获异常统一返回 500 JSON 并落日志；数据库回滚、报告兜底均有记录。
+- 安全约束：不打印提示词与回答正文、不打印 API Key，数据库连接串统一隐藏密码，`httpx/httpcore/openai` 固定压到 WARNING 防止 DEBUG 泄露请求头。
+
+```powershell
+# 实时查看后端日志（text 格式示例）
+Get-Content .\logs\app.log -Wait -Tail 50
+
+# 临时切换 JSON 输出 + DEBUG 级别
+$env:LOG_FORMAT="json"; $env:LOG_LEVEL="DEBUG"; uv run uvicorn backend.main:app --port 8100
+```
 
 ## 文档
 
 - [架构设计](docs/architecture.md)：模块职责、状态机、MySQL 数据模型、提示词与评分设计、测试策略
 - [API 文档](docs/api.md)：接口列表、请求/响应示例、错误约定
+- [代码讲解](docs/code-walkthrough.md)：逐模块代码导读、请求链路、设计取舍、二次开发指引与调试方法
 - [更新日志](CHANGELOG.md)
 
 ## 后续规划（P1）

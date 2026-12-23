@@ -60,7 +60,14 @@ def wait_ready(timeout: float = 25.0) -> bool:
 
 def main() -> int:
     env = os.environ.copy()
-    env.update({"LLM_MODE": "mock", "PYTHONIOENCODING": "utf-8"})
+    env.update(
+        {
+            "LLM_MODE": "mock",
+            "PYTHONIOENCODING": "utf-8",
+            "LOG_LEVEL": "WARNING",
+            "LOG_FILE": "",
+        }
+    )
     proc = subprocess.Popen(
         [
             sys.executable,

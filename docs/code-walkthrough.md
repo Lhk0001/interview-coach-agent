@@ -1,0 +1,561 @@
+# 代码讲解（Code Walkthrough）
+
+> 对应版本：`0.4.0`（FastAPI + Vue 3 + MySQL 8 + uv）
+>
+> 本文档是项目的「逐模块代码导读」，面向第一次接手或想深入理解实现的人。
+> 维护约定：改动 `backend/`、`frontend/`、测试、脚本或环境变量时，同步更新对应章节与 [CHANGELOG](../CHANGELOG.md)。
+>
+> 相关文档：[架构设计](architecture.md) · [API 文档](api.md) · [README](../README.md)
+>
+> 可观测性详解见 [架构设计 · 第 8 章 可观测性](architecture.md#8-可观测性日志与请求追踪)
+
+---
+
+## 目录
+
+1. [一次请求的完整链路](#1-一次请求的完整链路)
+2. [后端模块](#2-后端模块)
+3. [数据层：db / models / store](#3-数据层db--models--store)
+4. [前端模块](#4-前端模块)
+5. [脚本、测试与 CI](#5-脚本测试与-ci)
+6. [设计取舍](#6-设计取舍)
+7. [常见二次开发指引](#7-常见二次开发指引)
+8. [阅读顺序与调试方法](#8-阅读顺序与调试方法)
+
+---
+
+## 1. 一次请求的完整链路
+
+以「候选人提交回答」为例：
+
+```
+浏览器（Vue 组件，App.vue 持有全部状态）
+   │  api.js: fetch('/api/sessions/{id}/answer', {content})
+   ▼
+Vite dev server (5173) ── /api 代理（vite.config.js） ──▶ FastAPI (8100)
+                                                              │
+                     main.py：Pydantic 校验 → _run() 调 agent.answer()
+                                                              ▼
+                     agent.py：状态机编排（评估 → 追问/换题/结束）
+                        ├─ store.py：写 messages / evaluations / reports / sessions
+                        │      └─ db.py：session_scope 事务 + SQLAlchemy 引擎
+                        │             └─ models.py：ORM 映射 4 张 MySQL 表
+                        ├─ prompts.py：拼提示词
+                        └─ llm.py：调大模型（或 Mock）
+                                                              │
+                     返回 {evaluation, action, detail} ◀───────┘
+   │
+   ▼
+App.vue: detail.value = res.detail（整体替换）→ 页面响应式重渲染
+```
+
+**核心约定**
+
+- 所有写接口都返回**整个会话详情 `detail`**（`session` + `messages` + `evaluations` + `report` + `progress`），前端整体替换，不做增量合并。
+- 业务异常统一为 `AgentError(message, status_code)`，由 `main._run()` 映射成 HTTP 状态码；模型/数据库等基础设施异常在各自边界转成 `AgentError` / `RuntimeError`。
+- 每个请求经过访问日志中间件：`X-Request-ID` 贯穿访问日志、业务日志与模型调用日志，响应头回传；2xx INFO、4xx WARNING、5xx ERROR，未捕获异常统一返回 500 JSON。
+
+---
+
+## 2. 后端模块
+
+| 文件 | 职责 | 依赖 |
+|---|---|---|
+| `main.py` | 路由、参数校验、错误映射、静态资源托管、启动入口 | `agent` `store` `schemas` `llm` `prompts` `config` |
+| `schemas.py` | 请求体 Pydantic 模型（`SessionCreate`、`AnswerIn`） | — |
+| `config.py` | 集中配置：路径、端口、`DATABASE_URL`、LLM 参数、日志参数与 Mock 判定 | — |
+| `logging_config.py` | 日志系统：根日志器、JSON/文本格式、请求 ID 上下文、uvicorn 日志接入 | `config` |
+| `db.py` | SQLAlchemy 引擎单例、事务上下文、建库建表、连接错误提示 | `config` `models` |
+| `models.py` | 4 张表的 ORM 定义（InnoDB / utf8mb4 / JSON / 外键级联） | — |
+| `store.py` | 面向业务的字典结构 CRUD：会话、消息、评估、报告 | `db` `models` |
+| `llm.py` | OpenAI 兼容 Chat Completions 封装、JSON 稳健解析、Mock 降级 | `config` |
+| `prompts.py` | 人设提示词、各环节模板、岗位预设、Mock 题库 | — |
+| `agent.py` | **核心**：面试状态机、追问策略、评估归一化、报告生成与兜底 | `store` `prompts` `llm` |
+
+### 2.1 `config.py`
+
+配置优先级：**环境变量 > 项目根目录 `.env` > 代码默认值**。
+
+- `load_env()`：`python-dotenv` 读取 `.env`，`override=False`（真实环境变量优先，测试可覆盖）。
+- `database_url()`：返回 `DATABASE_URL`；未配置时用 `DEFAULT_DATABASE_URL`（compose 起的 MySQL：`127.0.0.1:3307/interview_coach`）。
+- `app_host()` / `app_port()`：`APP_HOST`（默认 `127.0.0.1`）/ `APP_PORT`（默认 `8100`）。
+- `llm_settings()`：集中判定是否 Mock——`LLM_MODE=mock`、无 Key、或 Key 还是占位符（`sk-xxx` / `your-`）时返回 `mock=True`，否则返回真实配置。
+- `log_level()` / `log_format()` / `log_file()` / `log_max_bytes()` / `log_backup_count()`：日志参数，非法值回退默认；`LOG_FILE` 缺失用 `logs/app.log`，显式设为空串则关闭文件输出。
+
+### 2.2 `schemas.py`
+
+- `SessionCreate`：`job_role`(≤50)、`level`、`interview_type`、`difficulty`、`max_questions`(3~10)、`resume_text`(≤8000)、`jd_text`(≤6000)，全部有默认值。
+- `AnswerIn`：`content`(1~8000)。
+
+长度/范围由 Pydantic 校验，失败 422；业务规则（如岗位不能为空白）放在路由层返回 400。
+
+### 2.3 `llm.py`
+
+```python
+class LLMClient:
+    def __init__(self, api_key="", base_url=..., model=..., timeout=60.0):
+        self._client = None
+        if self.api_key:                       # 只有传了 Key 才构造 OpenAI 客户端
+            self._client = OpenAI(api_key=..., base_url=..., timeout=..., max_retries=1)
+
+    @property
+    def mock(self) -> bool:
+        return self._client is None             # 没有 client 即 Mock 模式
+
+    def chat(self, messages, temperature=0.7, max_tokens=1200) -> str: ...
+    def chat_json(self, messages, temperature=0.3, max_tokens=1600) -> Dict[str, Any]:
+        return parse_json(self.chat(...))
+```
+
+- `chat()`：统一捕获 openai 异常 → `LLMError`；空内容也算异常。
+- `parse_json()`：容忍 ```json 代码块、前后解释文字（截取第一个 `{` 到最后一个 `}`）、要求结果必须是 `dict`。
+- `build_llm()`：读 `config.llm_settings()` 构造客户端。**全项目只有这里决定真实模型还是 Mock**。
+
+### 2.4 `prompts.py`
+
+三块内容：
+
+1. **业务常量**：`MAX_FOLLOWUPS = 2`、`DIMENSIONS`（专业准确性 / 逻辑结构 / 实践深度 / 表达沟通 / 岗位匹配）、`PRESETS`（8 个岗位）、`LEVELS` / `INTERVIEW_TYPES` / `DIFFICULTIES`。
+2. **Mock 素材**：`MOCK_HINT`、`MOCK_REFERENCE`、`MOCK_FOLLOWUPS`、按岗位分组的 `MOCK_QUESTIONS`、`MOCK_GENERIC`。
+3. **提示词构造器**（全部返回 `messages` 列表：system + user）：
+   - `_profile_block()`：拼面试信息（岗位/级别/类型/难度/题量/简历节选 1500 字/JD 节选 1200 字）。
+   - `build_system_prompt()`：面试官人设 + 七条准则（一次只问一个问题、结合简历/JD、不替候选人回答、不暴露评分规则、只输出 JSON 等）。
+   - `build_start_messages()`：生成 `{opening, first_question}`。
+   - `build_next_question_messages()`：带对话记录、已问题目、上一题不足 → `{question}`。
+   - `build_eval_messages()`：评分锚点、剩余追问次数、判定规则 → `{score, dimensions, strengths, weaknesses, reference_answer, verdict, followup_question}`。
+   - `build_hint_messages()`：2~3 条思路提示（不给答案）→ `{hint}`。
+   - `build_report_messages()`：带完整对话与逐题评估汇总 → `{summary, strengths, weaknesses, suggestions, question_summaries}`。
+
+> JSON 结构单独抽成 `_EVAL_SCHEMA` 等常量与指令拼接，避免 f-string 花括号转义问题。
+
+### 2.5 `agent.py`（核心）
+
+`InterviewAgent` 不依赖 HTTP，构造时接收 `LLMClient`（默认 `build_llm()`）。
+
+**状态与字段**
+
+- `session.status`：`created → ongoing → finished`
+- `current_index`：当前题号（1 起）
+- `followup_count`：当前题已追问次数（换题清零）
+
+**`create_session(payload)`**
+
+1. 先建会话（`created`）；
+2. Mock → `_mock_start()`；真实模型 → `chat_json(build_start_messages)` 取 `opening`、`first_question`；
+3. 失败回滚：`LLMError` → `store.delete_session(sid)` 后抛 502，不留空会话；
+4. 写 `opening`（question_index=0）与 `question`（question_index=1）消息，更新 `status="ongoing"`、`current_index=1`，返回 detail。
+
+**`answer(session_id, content)` 八步**
+
+```python
+# 1. 前置校验：会话存在、ongoing、回答非空
+# 2. 取当前题上下文
+q_index = int(session["current_index"])
+followups_used = int(session["followup_count"])
+answer_msg = store.add_message(session_id, "candidate", content, "answer", q_index)
+block = self._question_block(session_id, q_index)      # 题干 + 追问 + 各次回答
+# 3. 生成评估（真实模型 / Mock 规则）；失败则删除刚写回答并抛 502
+# 4. 追问资格二次校验：次数用尽或无追问文本 → 强制 pass
+# 5. upsert 评估（按 session_id + question_index）
+record = store.save_evaluation(session_id, q_index, answer_msg["id"],
+                               question_text, content, evaluation)
+# 6. 三分支
+if evaluation["verdict"] == "followup":
+    store.add_message(session_id, "interviewer", evaluation["followup_question"], "followup", q_index)
+    store.update_session(session_id, followup_count=followups_used + 1)
+    action = "followup"
+elif q_index >= int(session["max_questions"]):
+    self._finish(session_id)
+    action = "finished"
+else:
+    next_index = q_index + 1
+    question = self._generate_question(session_id, next_index)
+    store.add_message(session_id, "interviewer", question, "question", next_index)
+    store.update_session(session_id, current_index=next_index, followup_count=0)
+    action = "next"
+# 7. 返回 {evaluation, action, detail}
+```
+
+关键内部函数：
+
+- `_question_block()`：用 `question_index == 当前题号` 且类型为 `question/followup/answer` 圈出「一道题的完整上下文」；`_qa_text()` 再拼成「面试官：… / 候选人：…」。
+- `_normalize_evaluation()`：分数裁剪 0~100、缺失维度用总分补、列表字段容错、`verdict` 只认 `followup`。
+- `_mock_evaluation()`：纯规则评分——长度 <12 字给 35 分；否则 `55 + min(24, 长度/6) + 数字(+5) + 层次词(+4)`，有追问 +3，上限 95；五个维度加固定偏移；短答或「长但无数据」且还有追问额度时触发 followup。
+- `_generate_question()`：Mock 按岗位题库取题；真实模型取最近 6000 字对话 + 已问题目 + 上一题不足。
+- `hint()`：仅 `ongoing` 可用，提示以 `system/hint` 消息入库（挂当前题号）。
+- `skip_question()`：写 `system/skip` 消息（不产生评估），后续逻辑同 `answer` 的换题/结束分支。
+- `finish()`：幂等——已结束且已有报告直接返回。
+- `_finish()`：
+  - 服务端聚合：`overall = 逐题得分均值`，`dimensions = 各维度均值`；
+  - Mock 或没有评估 → `_mock_report()`；
+  - 真实模型成功 → `_normalize_report()` 把文字点评按题号对齐，缺失用评估兜底；
+  - 模型失败 → `_mock_report()` 兜底并在 `summary` 末尾注明，同时 `logger.warning(..., exc_info=True)` 记录 `source=fallback`；
+  - `store.save_report()` + `store.update_session(status="finished")`。
+
+### 2.6 日志系统 `logging_config.py`
+
+**一句话**：`main.py` 的中间件负责「每个请求一个 ID + 一行访问日志 + 异常兜底」，`logging_config.py` 负责「日志往哪里写、长什么样、每条都带什么字段」，其他模块在关键动作处 `extra` 附带业务字段。
+
+| 组件 | 作用 |
+|---|---|
+| `setup_logging(force=False)` | 初始化根日志器；按 `(LOG_LEVEL, LOG_FORMAT, LOG_FILE, LOG_MAX_BYTES, LOG_BACKUP_COUNT)` 签名判断是否已配置，配置变化自动重建；在 `lifespan`、`python -m backend.main`、`scripts/init_db.py` 调用 |
+| `JsonFormatter` / `TextFormatter` | 统一输出格式；标准字段 `time/level/logger/request_id/message`，`extra` 传入的字段在 JSON 中展开、在文本中追加为 `key=value`；异常输出 `exception` |
+| `RequestIdFilter` | 给每条 `LogRecord` 补 `request_id`（取 `ContextVar` 当前值，无请求时为 `-`） |
+| `set_request_id` / `get_request_id` / `reset_request_id` | 请求 ID 上下文管理；中间件进入时 `set`，`finally` 中 `reset` |
+| `normalize_request_id` | 校验客户端传入的 `X-Request-ID`（`[A-Za-z0-9._-]{1,64}`），非法或缺失时生成 16 位十六进制 ID |
+| `REQUEST_ID_HEADER` | 响应头名称常量 `X-Request-ID`；CORS 的 `expose_headers` 同步放行，浏览器可读取 |
+
+**输出与落盘**
+
+- 控制台 `StreamHandler(stdout)` 始终启用；`LOG_FILE` 非空时追加 `RotatingFileHandler`（默认 `logs/app.log`，10MB × 5 份，UTF-8，`delay=True` 避免空文件）。
+- 日志文件不可写时捕获 `OSError` 降级为仅控制台，不影响服务启动；`logs/` 已在 `.gitignore` 中。
+- `uvicorn` / `uvicorn.error` 清空自有 handler 后向根日志器传播；`uvicorn.access` 直接禁用——访问日志统一由本系统的中间件输出，避免重复。
+- `httpx` / `httpcore` / `openai` 固定 `WARNING`：即使 `LOG_LEVEL=DEBUG` 也不会把带 `Authorization` 的请求头写进日志。
+
+**在 `main.py` 中的接入**
+
+```python
+@app.middleware("http")
+async def access_log_middleware(request, call_next):
+    request_id = normalize_request_id(request.headers.get(REQUEST_ID_HEADER))
+    token = set_request_id(request_id)
+    start = time.perf_counter()
+    try:
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception("请求处理出现未捕获异常", extra={...})
+            response = JSONResponse(500, {"detail": "服务器内部错误，请稍后重试"})
+        response.headers[REQUEST_ID_HEADER] = request_id
+        _log_access(request, response.status_code, start)   # 2xx INFO / 4xx WARNING / 5xx ERROR
+        return response
+    finally:
+        reset_request_id(token)
+```
+
+- 同步路由在线程池中执行时 `ContextVar` 会被复制，因此 `agent.py`、`llm.py` 里打的日志同样带同一个 `request_id`（`tests/test_logging.py::test_agent_logs_carry_request_id_from_request` 覆盖）。
+- `_run()` 捕获 `AgentError` 时记录 `operation/status/error/session_id`：4xx 为 WARNING、5xx 为 ERROR 并带堆栈；未捕获异常由中间件统一记堆栈并返回 500 JSON（不向前端泄露内部细节）。
+
+**覆盖点速查**（详见 [架构设计 · 可观测性](architecture.md#8-可观测性日志与请求追踪)）
+
+| 模块 | 记录内容 |
+|---|---|
+| `main.py` | 应用启动/关闭、Agent 初始化（模式/模型/脱敏连接串）、访问日志、业务拒绝与 5xx、未捕获异常 |
+| `agent.py` | 创建会话、开场失败回滚、回答处理（分数/判定/分支）、追问强制降级、提示/跳过/提前结束、报告生成（`source=llm/mock/local/fallback`） |
+| `llm.py` | 调用成功（`latency_ms/prompt_chars/response_chars/finish_reason/tokens`）、失败、空响应、JSON 解析降级（带截断 preview）；不打印正文与 API Key |
+| `db.py` | 引擎创建/重建、自动建库失败（DEBUG）、连接失败（ERROR）、事务回滚（WARNING）；连接串统一隐藏密码 |
+
+---
+
+## 3. 数据层：db / models / store
+
+数据库固定为 **MySQL 8.0**（InnoDB / utf8mb4）。这一层关注三件事：**连接怎么建、事务怎么管、SQL 怎么写**。
+
+### 3.1 `models.py` —— 四张表
+
+| 表 | 主键 / 唯一约束 | 关键列 |
+|---|---|---|
+| `sessions` | PK `id VARCHAR(32)` | `title/job_role/level/interview_type/difficulty`、`max_questions`、`resume_text TEXT`、`jd_text TEXT`、`status VARCHAR(16)`、`current_index`、`followup_count`、`created_at/updated_at DATETIME` |
+| `messages` | PK `id BIGINT AUTO_INCREMENT` | `session_id`（FK→`sessions.id` ON DELETE CASCADE，索引）、`role`、`msg_type`、`content TEXT`、`question_index`、`created_at` |
+| `evaluations` | PK `id BIGINT AUTO_INCREMENT`；UNIQUE `(session_id, question_index)`（`uq_evaluations_session_question`） | `session_id`（FK CASCADE）、`message_id`、`question/answer TEXT`、`score DOUBLE`、`dimensions/strengths/weaknesses JSON`、`reference_answer TEXT`、`verdict`、`created_at` |
+| `reports` | PK `session_id`（FK CASCADE） | `overall_score`、`summary TEXT`、`dimensions/strengths/weaknesses/suggestions/question_summaries JSON`、`created_at` |
+
+每张表统一带 MySQL 建表参数：
+
+```python
+MYSQL_TABLE_ARGS = {
+    "mysql_engine": "InnoDB",
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_unicode_ci",
+}
+```
+
+- JSON 列用 SQLAlchemy `JSON` 类型，dict/list 自动序列化（`store.py` 不再手工 `json.dumps/loads`）。
+- 外键全部 `ondelete="CASCADE"`：删除会话时由 MySQL 原子级联删除子表。
+- 模型只做结构定义，不定义 `relationship`（本项目查询简单，`store.py` 用显式查询，避免懒加载陷阱）。
+
+### 3.2 `db.py` —— 引擎与事务
+
+```python
+def get_engine() -> Engine:
+    """按当前 DATABASE_URL 返回引擎；URL 变化时自动重建（便于测试隔离）。"""
+    global _engine, _engine_url, _session_factory
+    url = config.database_url()
+    if _engine is None or _engine_url != url:
+        if _engine is not None:
+            _engine.dispose()
+        _engine = create_engine(url, pool_pre_ping=True, pool_recycle=1800, future=True)
+        _engine_url = url
+        _session_factory = sessionmaker(bind=_engine, expire_on_commit=False, future=True)
+    return _engine
+
+@contextmanager
+def session_scope() -> Iterator[Session]:
+    """事务上下文：正常提交、异常回滚、最终关闭连接。"""
+    get_engine()
+    session = _session_factory()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+```
+
+- `pool_pre_ping=True` + `pool_recycle=1800`：防止 MySQL 8 小时空闲断连和陈旧连接。
+- `expire_on_commit=False`：commit 后仍可读取 ORM 对象属性（`store.py` 在事务内构造返回字典）。
+- `reset_engine()`：释放引擎，测试和切换配置用。
+- `ensure_database()`：把 URL 的 database 去掉后连服务器执行 `CREATE DATABASE IF NOT EXISTS ... utf8mb4`；账号无 CREATE 权限时静默返回 `False`（由后续 `create_all` 给出错误或用户预先建库）。
+- `init_db(drop_all=False)`：`drop_all`（测试用）+ `create_all`；捕获 `OperationalError` 转成带当前（隐藏密码的）连接串和操作提示的 `RuntimeError`。
+- `safe_database_url()`：`make_url(...).render_as_string(hide_password=True)`，日志/报错不泄露密码。
+
+### 3.3 `store.py` —— 业务 CRUD
+
+对外函数签名与 SQLite 版本完全一致（`agent.py`、`main.py`、测试都不需要改），内部换成 ORM：
+
+| 函数 | 实现要点 |
+|---|---|
+| `create_session` | 生成 `uuid4().hex[:12]` id；构造 `SessionModel` 后 `add + flush`，**在事务内**直接 `_session_dict(row)` 返回 |
+| `get_session` / `list_sessions` | `session.get()` / `select().order_by(updated_at.desc()).limit(limit)` |
+| `update_session` | 白名单字段（`_SESSION_FIELDS`）过滤后 `setattr`；有更新时刷新 `updated_at`；不存在返回 `None` |
+| `delete_session` | `session.delete(row)`，子表靠数据库 `ON DELETE CASCADE` 清理 |
+| `add_message` | 插入消息并 `UPDATE sessions SET updated_at=?`，保证侧栏按最近活动排序 |
+| `delete_message` | 评估失败时回滚刚写入的回答消息 |
+| `save_evaluation` | MySQL 方言 `INSERT ... ON DUPLICATE KEY UPDATE`（`sqlalchemy.dialects.mysql.insert`），同题多轮追问覆盖为最新评估 |
+| `save_report` | `session.merge(ReportModel(...))`（按主键存在即更新） |
+| `get_session_detail` | 聚合 session + messages + evaluations + report + progress 成接口结构 |
+
+**评估 upsert**（同题追答覆盖）：
+
+```python
+stmt = mysql_insert(EvaluationModel).values(**values)
+stmt = stmt.on_duplicate_key_update(
+    message_id=stmt.inserted.message_id,
+    question=stmt.inserted.question,
+    answer=stmt.inserted.answer,
+    score=stmt.inserted.score,
+    dimensions=stmt.inserted.dimensions,
+    strengths=stmt.inserted.strengths,
+    weaknesses=stmt.inserted.weaknesses,
+    reference_answer=stmt.inserted.reference_answer,
+    verdict=stmt.inserted.verdict,
+    created_at=stmt.inserted.created_at,
+)
+with _scope() as session:
+    session.execute(stmt)
+```
+
+- `_evaluation_dict()` 中 `message_id` 指向**触发本次评估的候选人回答**，前端据此把评估卡挂到对应气泡下。
+- 时间统一 `datetime.now().replace(microsecond=0)` 存 `DATETIME`，序列化时 `strftime("%Y-%m-%d %H:%M:%S")`，与 API 文档一致。
+- `init_db()` 只是转调 `db.init_db()`（兼容旧调用方）。
+
+---
+
+## 4. 前端模块
+
+### 4.1 工程入口
+
+- `frontend/vite.config.js`：`server.proxy['/api']` → `process.env.VITE_API_TARGET || 'http://127.0.0.1:8100'`。
+- `frontend/src/api.js`：`request(url, options)` 统一 `fetch`，非 2xx 抛 `Error(detail || 请求失败(status))`；`api` 对象封装全部接口。
+- `frontend/src/main.js`：`createApp(App).use(...)` 挂载 + 引入 `style.css`。
+- `frontend/index.html`：挂载点 `#app` + 内联 SVG favicon（无外部资源）。
+
+### 4.2 `App.vue` —— 状态中心
+
+| 状态 | 说明 |
+|---|---|
+| `health` / `presets` | 后端模式与配置预设（决定表单选项） |
+| `detail` | 当前会话完整详情，**唯一业务数据源** |
+| `sessions` | 历史会话列表 |
+| `draft` | 输入框草稿（在 App 层，发送成功才清空，失败保留） |
+| `busy` | `create / answer / hint / skip / finish / loading`，控制禁用与等待文案 |
+| `error` | 顶部错误条，6 秒自动消失 |
+| `showReport` | 报告抽屉开关 |
+
+计算属性（`currentSession`、`report`、`status`、`progressPercent`、`busyText`、`modeText`）全部由 `detail` / `health` 派生，没有冗余状态。
+
+操作函数统一套路（`onCreate`、`onAnswer`、`onHint`、`onSkip`、`onFinish` 相同）：
+
+```js
+async function onAnswer(text) {
+  if (busy.value || !currentSession.value) return
+  busy.value = 'answer'
+  error.value = ''
+  try {
+    const res = await api.answer(currentSession.value.id, text)
+    detail.value = res.detail        // 整体替换
+    draft.value = ''                 // 成功后清草稿
+    refreshSessions()
+    if (res.action === 'finished') showReport.value = true
+  } catch (e) {
+    showError(e.message)             // 失败保留草稿，可重试
+  } finally {
+    busy.value = ''
+  }
+}
+```
+
+- `onSkip` / `onFinish` / `onDelete` 带 `window.confirm`。
+- `onRestart`：关闭报告、清空 `detail` 回到欢迎页。
+- `onMounted`：并发加载 `health` + `presets`；失败提示后端未启动；历史列表刷新失败静默。
+
+### 4.3 组件
+
+| 组件 | 职责与关键实现 |
+|---|---|
+| `SessionForm.vue` | 本地表单：岗位预设或自定义、级别、难度、类型 chips、题量步进器（夹在 min/max）、可折叠简历/JD；校验非空岗位后 `emit('create', payload)` |
+| `SessionList.vue` | 渲染历史；点击 `open`；删除按钮 `@click.stop` 后 `delete`；`statusText()` 映射状态文案 |
+| `ChatPanel.vue` | 对话流 + 输入区。`v-model:draft` 透传草稿；`evalByMessage` 以 `message_id` 为键把评估卡挂到回答气泡下；`skip` 居中灰条、`hint` 黄色提示卡；`isInjecting` 时显示三点动画；`watch` 消息数 / busy / 状态 / 会话 id 自动滚底；`Ctrl/Cmd+Enter` 发送；结束态替换输入区为「查看复盘报告」 |
+| `EvalCard.vue` | 分数徽标（≥80 high / ≥60 mid / 其余 low）、verdict 标签、五维度进度条、亮点/不足两栏、`<details>` 参考要点 |
+| `ReportDrawer.vue` | 右侧滑出：圆环总分、等级、标签、维度条、优势/短板、建议列表、逐题回顾（按题号取评估里的参考要点）、关闭/再来一场 |
+
+### 4.4 数据流要点
+
+- 评估卡之所以能「旧回答上的卡消失、新回答上出现新卡」，是因为后端 upsert 后 `message_id` 换成了最新回答的 id，前端只做 Map 查找，无需清理逻辑。
+- 等待态的「面试官正在输入」气泡只由 `busy` 驱动，不写入数据库。
+- 历史记录点击打开时直接 `GET /api/sessions/{id}` 拿完整 detail，因此已结束的会话也能复看评估与报告。
+
+---
+
+## 5. 脚本、测试与 CI
+
+### 5.1 脚本
+
+- `scripts/init_db.py`：先 `setup_logging()`，再 `db.ensure_database()` + `db.init_db()`，幂等；成功/失败通过日志输出（被 `run.bat` 和手动流程调用）。
+- `scripts/smoke_test.py`：以 `LLM_MODE=mock`、`LOG_LEVEL=WARNING`、`LOG_FILE=`（不落文件）子进程启动 uvicorn（端口 8010，使用业务库 `interview_coach`），用 `urllib` 走真实 HTTP：健康检查 → 预设 → 创建 → 短答追问 → 补答换题 → 提示 → 换题/跳过 → 结束报告 → 列表/详情/删除。
+- `scripts/mysql/init/01-init.sql`：compose 首次建数据卷时执行，创建 `interview_coach_test` 并给 `interview` 用户授予两个库的权限。
+
+### 5.2 pytest
+
+`tests/conftest.py` 的 `isolated_env` 是 `autouse` fixture：
+
+1. `DATABASE_URL` 指向 `TEST_DATABASE_URL`（默认 `interview_coach_test`）；
+2. `LLM_MODE=mock`、清空 `LLM_API_KEY`；
+3. 日志固定 `LOG_LEVEL=INFO`、`LOG_FORMAT=text`、`LOG_FILE=`（不写文件，测试日志由 pytest caplog 捕获）；
+4. `db.reset_engine()` → `db.ensure_database()` → `db.init_db(drop_all=True)`（每用例清表重建，隔离数据）。
+
+| 文件 | 覆盖 |
+|---|---|
+| `tests/test_llm.py` | `parse_json` 容错、Mock 判定、有 Key 走 api 配置、`DATABASE_URL` 默认值与环境覆盖 |
+| `tests/test_store.py` | 会话 CRUD、评估 upsert（id 不变、内容覆盖）、级联删除清空四张表 |
+| `tests/test_agent.py` | 追问→补答→换题、答满自动出报告、追问上限 2 次、提示/跳过/提前结束/幂等 finish、异常分支、评估归一化 |
+| `tests/test_api.py` | TestClient：健康检查/预设、完整接口流、400/404/422 校验 |
+| `tests/test_logging.py` | 日志配置解析与非法值回退、JSON/文本格式与异常输出、请求 ID 校验与上下文、幂等初始化、文件日志写入、模型调用指标/失败/脱敏、访问日志、业务日志请求 ID 透传、未捕获异常 500、报告兜底日志 |
+
+### 5.3 CI（`.github/workflows/ci.yml`）
+
+- `backend` job：MySQL 8.0 service 容器（`3307:3306`）→ `astral-sh/setup-uv` → `uv sync --frozen` → `uv run ruff check .` → `uv run pytest` → `uv run python scripts/smoke_test.py`。
+- `frontend` job：Node 20 → `npm ci` → `npm run build`。
+- 环境变量：`DATABASE_URL` 用 `interview` 账号的业务库；`TEST_DATABASE_URL` 用 root 账号（测试自动建 `interview_coach_test`）。
+
+### 5.4 Docker 与 compose
+
+- `Dockerfile` 两阶段：`node:20-alpine` 构建前端 → `python:3.11-slim` 内 `pip install uv` + `uv sync --frozen --no-dev`（把 `.venv/bin` 加入 PATH），创建 `/app/logs`，默认 `LOG_LEVEL=INFO`、`LOG_FORMAT=json`、`LOG_FILE=/app/logs/app.log`，复制 `backend/` 与 `frontend/dist`，健康检查打 `/api/health`。
+- `docker-compose.yml`：`mysql`（8.0，utf8mb4，健康检查，挂载 `mysql-data` 与初始化 SQL，映射 `127.0.0.1:3307:3306`）+ `app`（`depends_on: mysql condition: service_healthy`，`DATABASE_URL` 指向容器内 `mysql:3306`，`LOG_*` 可透传环境变量，日志卷 `app-logs:/app/logs` 持久化）。
+
+---
+
+## 6. 设计取舍
+
+1. **整包 detail 返回**：前端不做乐观更新与增量合并，状态永远以服务端为准；代价是每轮多传一点历史消息，简单版可接受。
+2. **评估按题号 upsert**：每题只保留最新一份评估，报告、总分、逐题回顾口径统一；前端靠 `message_id` 自然处理评估卡位置。
+3. **服务端兜底而非只靠提示词**：追问次数、分数范围、报告数字都在代码里复算/校验，模型输出异常时行为仍可预期。
+4. **可回滚的写操作**：开场失败删会话、评估失败删回答消息、报告失败本地兜底，避免失败后的脏状态。
+5. **Mock 是规则引擎而不是假数据**：共用同一套状态机与接口，测试、演示、CI 测的是真实业务流程。
+6. **存储层函数签名不变**：从 SQLite 迁到 MySQL 时只重写 `store.py` 内部，`agent.py`、`main.py`、测试零改动，体现分层价值。
+7. **UV 管理依赖**：`pyproject.toml` 声明 + `uv.lock` 锁定 + `.python-version` 固定版本；`[tool.uv] package = false` 表明这是应用而非库。
+8. **同步栈**：接口全部同步函数，FastAPI 放进线程池执行；SQLAlchemy 同步引擎配合线程池足够单机使用，后续要做 SSE 流式再局部改成异步/生成器。
+9. **可观测性内建而非外挂**：请求 ID、访问日志、异常兜底、模型指标、数据库回滚都落在现有模块边界上，不引入额外依赖；结构化字段用 `extra` 约定而非字符串拼接，开发期 `text` 可读、容器内 `json` 可采集。
+
+---
+
+## 7. 常见二次开发指引
+
+### 7.1 新增配置项
+
+1. `backend/config.py` 增加读取函数（记得 `load_env()`）；日志相关参数放这里并由 `logging_config.setup_logging()` 读取；
+2. `.env.example` 与 README 环境变量表同步；
+3. Docker compose 的 `environment` 按需透传（日志参数已透传 `LOG_LEVEL` / `LOG_FORMAT` / `LOG_FILE`）。
+
+### 7.2 新增/修改数据表字段
+
+1. 改 `backend/models.py`；
+2. 如果是新字段，`store.py` 对应的 `_xxx_dict()` 与写入函数补上；
+3. 本地执行 `uv run python scripts/init_db.py`（仅 `create_all`，不会给已有表加列；字段变更开发期可直接删库/删表重建，长期建议引入 Alembic）；
+4. 更新 `docs/architecture.md` 数据模型与 `tests/test_store.py`。
+
+### 7.3 新增接口
+
+1. `schemas.py` 定义请求体；
+2. `agent.py` 写业务方法（抛 `AgentError` 带状态码）；
+3. `main.py` 加路由 + `_run(...)` 包装；
+4. `tests/test_api.py` 补接口测试，`frontend/src/api.js` 补方法；
+5. 更新 `docs/api.md`。
+
+### 7.4 改提示词 / 评分规则
+
+- 提示词模板都在 `prompts.py`；评分维度常量 `DIMENSIONS` 同时驱动前端维度条与报告聚合，增删维度需注意旧数据。
+- 调整 Mock 行为改 `agent.py` 的 `_mock_*` 方法，并补 `tests/test_agent.py` 断言。
+
+### 7.5 改造成流式输出（SSE）
+
+1. `llm.py` 增加 `stream_chat()` 生成器；
+2. `agent.py` 拆分「评估完成」与「生成下一题」为可流式的步骤；
+3. `main.py` 改用 `StreamingResponse`，事件类型如 `eval` / `delta` / `done`；
+4. `api.js` 用 `fetch` + `ReadableStream` 读事件，`ChatPanel` 追加文本。
+
+---
+
+## 8. 阅读顺序与调试方法
+
+**推荐阅读顺序**
+
+1. `backend/agent.py` 的 `answer()`（全部业务流）
+2. `backend/main.py` + `schemas.py`（如何暴露成接口）
+3. `backend/models.py` → `db.py` → `store.py`（数据怎么落 MySQL）
+4. `backend/prompts.py` → `llm.py`（模型怎么问、怎么解析）
+5. `frontend/src/App.vue` → `ChatPanel.vue` → 其他组件
+6. `backend/logging_config.py` 与 `main.py` 的访问日志中间件（排查链路怎么串起来）
+7. `tests/` 与 `scripts/smoke_test.py`，对照跑一遍
+
+**调试方法**
+
+```powershell
+# 1) MySQL 容器
+docker compose up -d mysql
+docker compose ps
+
+# 2) 直接看库里的数据
+docker exec -it interview-coach-mysql mysql -uinterview -pinterview interview_coach \
+  -e "SELECT id,title,status,current_index,followup_count FROM sessions ORDER BY updated_at DESC LIMIT 5;"
+
+# 3) 单测 / 冒烟
+uv run pytest tests/test_agent.py -q
+uv run python scripts/smoke_test.py
+
+# 4) 接口调试
+uv run uvicorn backend.main:app --host 127.0.0.1 --port 8100 --reload
+# 打开 http://127.0.0.1:8100/docs
+
+# 5) 日志排查（默认输出控制台 + logs/app.log）
+Get-Content .\logs\app.log -Wait -Tail 50
+# 按请求 ID 串联一次请求的全部日志（PowerShell）
+Select-String -Path .\logs\app.log -Pattern 'req-abc-1'
+# 临时开 DEBUG + JSON
+$env:LOG_LEVEL="DEBUG"; $env:LOG_FORMAT="json"; uv run uvicorn backend.main:app --port 8100
+```
+
+**常见问题**
+
+| 现象 | 排查方向 |
+|---|---|
+| 启动报「无法连接 MySQL」 | 容器是否 healthy、`.env` 的 `DATABASE_URL` 端口/库名/账号是否正确、3307 是否被占用；日志「无法连接 MySQL」记录已脱敏的连接串与原始错误 |
+| 页面提示无法连接后端 | 后端 8100 是否启动、Vite 代理目标 `VITE_API_TARGET` 是否指向正确端口 |
+| 真实模型模式总是 502 | 先按前端响应头 `X-Request-ID` 查日志中的「大模型调用失败」（含 `model` / `latency_ms` / 错误原因）；再核对 `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` 与网络余额，可临时 `LLM_MODE=mock` 验证流程 |
+| 模型输出解析失败 | 查 WARNING「模型返回内容不是合法 JSON / JSON 无法解析」，`preview` 字段是模型输出的前 120 字符 |
+| 报告内容带有「本地规则兜底」说明 | 搜日志 WARNING「报告生成失败，已使用本地规则兜底」与对应 502/模型错误，确认是模型侧问题 |
+| 没有生成 `logs/app.log` | 是否设置了 `LOG_FILE=`（空串关闭文件日志）、进程对 `logs/` 是否有写权限（无权限会降级为仅控制台并打 WARNING）；`delay=True` 下首次真正写日志才创建文件 |
+| pytest 失败提示库不存在 | 先 `docker compose up -d mysql`；自备 MySQL 需按 README 建 `interview_coach_test` 并授权 |
+| 改了 `.env` 不生效 | 重启 uvicorn；已有同名环境变量优先级高于 `.env`；`LOG_*` 改动需重启进程重新执行 `setup_logging()` |

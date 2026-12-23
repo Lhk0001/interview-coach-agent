@@ -22,10 +22,13 @@ DEFAULT_TEST_DATABASE_URL = (
 
 @pytest.fixture(autouse=True)
 def isolated_env(monkeypatch):
-    """每个用例：切到测试库 → 尝试建库 → 删表重建 → Mock 模式。"""
+    """每个用例：切到测试库 → 尝试建库 → 删表重建 → Mock 模式 → 关闭文件日志。"""
     monkeypatch.setenv("DATABASE_URL", os.getenv("TEST_DATABASE_URL") or DEFAULT_TEST_DATABASE_URL)
     monkeypatch.setenv("LLM_MODE", "mock")
     monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+    monkeypatch.setenv("LOG_FORMAT", "text")
+    monkeypatch.setenv("LOG_FILE", "")
 
     from backend import db
 

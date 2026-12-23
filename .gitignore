@@ -8,6 +8,7 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
+logs/
 
 # 环境变量（不要提交真实 API Key 与数据库密码）
 .env

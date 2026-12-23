@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import time
 from typing import Any, Dict, List
 
 from . import config
+
+logger = logging.getLogger(__name__)
 
 
 class LLMError(RuntimeError):
@@ -22,12 +26,21 @@ def parse_json(text: str) -> Dict[str, Any]:
     except json.JSONDecodeError:
         start, end = raw.find("{"), raw.rfind("}")
         if start == -1 or end <= start:
+            logger.warning(
+                "模型返回内容不是合法 JSON",
+                extra={"preview": raw[:120], "length": len(raw)},
+            )
             raise LLMError(f"模型返回内容不是合法 JSON：{raw[:120]}") from None
         try:
             data = json.loads(raw[start : end + 1])
         except json.JSONDecodeError as exc:
+            logger.warning(
+                "模型返回的 JSON 无法解析",
+                extra={"preview": raw[:120], "error": str(exc)},
+            )
             raise LLMError(f"模型返回的 JSON 无法解析：{exc}") from exc
     if not isinstance(data, dict):
+        logger.warning("模型返回的 JSON 不是对象类型", extra={"type": type(data).__name__})
         raise LLMError("模型返回的 JSON 不是对象类型")
     return data
 
@@ -71,7 +84,10 @@ class LLMClient:
         max_tokens: int = 1200,
     ) -> str:
         if self._client is None:
+            logger.warning("Mock 模式下调用了大模型接口", extra={"model": self.model})
             raise LLMError("当前为 Mock 模式，未配置大模型 API Key")
+        prompt_chars = sum(len(str(item.get("content", ""))) for item in messages)
+        start = time.perf_counter()
         try:
             resp = self._client.chat.completions.create(
                 model=self.model,
@@ -79,11 +95,46 @@ class LLMClient:
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
-            content = (resp.choices[0].message.content or "").strip() if resp.choices else ""
+            latency_ms = round((time.perf_counter() - start) * 1000, 1)
+            choice = resp.choices[0] if resp.choices else None
+            content = (choice.message.content or "").strip() if choice else ""
+            usage = getattr(resp, "usage", None)
+            finish_reason = getattr(choice, "finish_reason", None)
         except Exception as exc:  # openai 的各类异常统一包装
+            logger.error(
+                "大模型调用失败",
+                extra={
+                    "model": self.model,
+                    "latency_ms": round((time.perf_counter() - start) * 1000, 1),
+                    "prompt_chars": prompt_chars,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
             raise LLMError(f"大模型调用失败：{exc}") from exc
         if not content:
+            logger.warning(
+                "大模型返回空内容",
+                extra={
+                    "model": self.model,
+                    "latency_ms": latency_ms,
+                    "finish_reason": finish_reason,
+                },
+            )
             raise LLMError("大模型返回了空内容")
+        logger.info(
+            "大模型调用完成",
+            extra={
+                "model": self.model,
+                "latency_ms": latency_ms,
+                "prompt_chars": prompt_chars,
+                "response_chars": len(content),
+                "finish_reason": finish_reason,
+                "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                "completion_tokens": getattr(usage, "completion_tokens", None),
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+        )
         return content
 
     def chat_json(

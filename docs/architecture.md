@@ -12,7 +12,8 @@ FastAPI (backend, 8100)
  ├─ agent.py     InterviewAgent：状态机编排、追问策略、评估与报告
  ├─ prompts.py   面试官人设、出题 / 评估 / 提示 / 报告提示词、Mock 题库
  ├─ llm.py       OpenAI 兼容接口封装、JSON 稳健解析、Mock 降级
- ├─ config.py    集中配置（路径、端口、DATABASE_URL、LLM 参数，环境变量 > .env > 默认值）
+ ├─ logging_config.py 集中日志：JSON/文本格式、请求 ID、访问日志中间件支撑、轮转文件
+ ├─ config.py    集中配置（路径、端口、DATABASE_URL、LLM 参数、日志参数，环境变量 > .env > 默认值）
  ├─ store.py     数据读写：会话 / 消息 / 评估 / 报告（面向业务的字典结构）
  ├─ db.py        SQLAlchemy 引擎、事务上下文、建库建表、连接错误提示
  └─ models.py    ORM 模型（4 张 MySQL 表）
@@ -32,8 +33,9 @@ FastAPI (backend, 8100)
 | `models.py` | 四张表的 ORM 定义、索引、唯一约束、外键级联、JSON 列、MySQL 表参数 | 查询与业务判断 |
 | `db.py` | 引擎单例（URL 变化自动重建）、`session_scope` 事务、`ensure_database`、`init_db`、错误提示 | 业务 CRUD |
 | `store.py` | 提供与之前版本一致的函数 API，内部用 ORM 完成 CRUD、评估 upsert、报告保存、聚合查询 | HTTP、LLM 调用 |
-| `agent.py` | 编排一次面试的生命周期；追问次数控制；评估归一化；报告汇总与兜底 | HTTP 协议细节 |
-| `main.py` | 暴露 REST 接口；`AgentError` → HTTP 状态码；托管前端构建产物 | 业务逻辑 |
+| `agent.py` | 编排一次面试的生命周期；追问次数控制；评估归一化；报告汇总与兜底；关键业务动作日志 | HTTP 协议细节 |
+| `logging_config.py` | 根日志器初始化、JSON/文本格式化、`request_id` 上下文与过滤器、uvicorn 日志接入 | 业务日志内容 |
+| `main.py` | 暴露 REST 接口；`AgentError` → HTTP 状态码；访问日志与请求 ID 中间件；未捕获异常兜底；托管前端构建产物 | 业务逻辑 |
 
 ## 3. 一次回答的处理流程
 
@@ -113,10 +115,51 @@ created ──create_session──▶ ongoing ──(答完/跳过最后一题 �
 
 测试数据库：`tests/conftest.py` 通过 `TEST_DATABASE_URL`（默认 `interview_coach_test` 库）连接 MySQL，每个用例 `drop_all + create_all` 隔离数据，不污染业务库 `interview_coach`。CI 中使用 MySQL 8.0 service 容器并让后端 job 跑完全部测试与冒烟脚本。
 
-## 8. 扩展点
+## 8. 可观测性（日志与请求追踪）
+
+**日志链路**
+
+```
+请求进入
+  └─ access_log_middleware：沿用/生成 X-Request-ID → 写入 ContextVar → 计时
+       ├─ 业务日志（main / agent / llm / db）由 RequestIdFilter 自动带上 request_id
+       ├─ 访问日志：method / path / status / duration_ms / client / session_id
+       ├─ 未捕获异常：logger.exception 记录堆栈 → 统一返回 500 JSON
+       └─ 响应头回传 X-Request-ID
+```
+
+**日志配置（`backend/logging_config.py`）**
+
+- `setup_logging()`：在 `lifespan` 启动、`python -m backend.main`、脚本中调用；按 `(LOG_LEVEL, LOG_FORMAT, LOG_FILE, LOG_MAX_BYTES, LOG_BACKUP_COUNT)` 签名幂等，配置变化自动重建处理器。
+- 输出：`StreamHandler(stdout)` + 可选的 `RotatingFileHandler`（默认 `logs/app.log`，10MB × 5 份，UTF-8，`delay=True` 不产生空文件）；`LOG_FILE=` 空串关闭文件输出；文件不可写时降级为仅控制台。
+- 格式：`text` 单行（`时间 级别 [request_id] logger: 消息 | key=value`）；`json` 单行 JSON（`time/level/logger/request_id/message` + 业务字段 + `exception`）。
+- 请求 ID：`contextvars.ContextVar` 保存，`RequestIdFilter` 注入每条 `LogRecord`；业务日志与访问日志共享同一个 ID，同步路由在线程池中执行时上下文会自动复制。
+- uvicorn 接入：`uvicorn` / `uvicorn.error` 清空自有 handler 并向上传播到根日志器；`uvicorn.access` 禁用，避免与中间件访问日志重复。
+- 降噪与脱敏：`httpx` / `httpcore` / `openai` 固定 WARNING（防止 DEBUG 下请求头里的 `Authorization` 落盘）；不记录提示词正文、候选人回答正文与 API Key；连接串统一经 `safe_database_url()` / `_masked_url()` 隐藏密码。
+
+**日志覆盖点**
+
+| 位置 | 事件 | 级别与字段 |
+|---|---|---|
+| `main.py` 中间件 | 每个请求完成 | 2xx INFO、4xx WARNING、5xx ERROR；`/api/health` 2xx 降为 DEBUG；`method/path/status/duration_ms/client/session_id` |
+| `main.py` 中间件 | 未捕获异常 | ERROR + 堆栈；返回 `{"detail": "服务器内部错误，请稍后重试"}` |
+| `main.py` `_run()` | 业务拒绝/失败（`AgentError`） | 4xx WARNING、5xx ERROR + 堆栈；`operation/status/error/session_id` |
+| `agent.py` | 创建会话、会话开始、回答处理、追问强制降级、提示、跳过、提前结束、报告生成 | INFO；`session_id/question_index/score/verdict/action/source` 等 |
+| `agent.py` | 开场失败/评估失败回滚、报告兜底 | ERROR（带回滚动作） / WARNING + 堆栈（`source=fallback`） |
+| `llm.py` | 模型调用成功 / 失败 / 空响应 / JSON 解析降级 | INFO 记录 `model/latency_ms/prompt_chars/response_chars/finish_reason/prompt_tokens/completion_tokens`；失败 ERROR、空响应与解析降级 WARNING |
+| `db.py` | 引擎创建/重建、连接失败、事务回滚、自动建库失败 | INFO（连接串脱敏）、ERROR、WARNING、DEBUG |
+
+**排查约定**
+
+- 前端报错时会展示后端 `detail`；按响应头 `X-Request-ID` 可在日志中串联「访问日志 → 业务日志 → 模型调用日志」。
+- 模型返回不合法 JSON 时，`llm.py` 的 WARNING 会带 `preview`（截断后的模型输出前 120 字符），便于判断是格式漂移还是空返回。
+- 报告兜底（`source=fallback`）在日志中可见，不会再像早期版本那样只能从报告 `summary` 里发现。
+
+## 9. 扩展点
 
 - **流式输出**：在 `agent.py` 中将 LLM 调用替换为流式 generator，路由改用 `StreamingResponse`（SSE）
 - **RAG 题库 / 简历文件解析**：新增独立服务模块，在 `agent._generate_question` 前注入检索与解析结果
 - **数据库迁移工具**：当前用 `create_all` 建表，表结构迭代时可引入 Alembic 管理版本化迁移
 - **多模型切换**：全部收敛在 `config.llm_settings` + `llm.py`，按需扩展供应商参数
 - **账号与多用户**：在 `sessions` 增加 `user_id`，路由层加鉴权依赖
+- **集中日志采集**：`LOG_FORMAT=json` 对接 ELK / Loki / 云日志；如需 OpenTelemetry 可在中间件中追加 trace_id 字段

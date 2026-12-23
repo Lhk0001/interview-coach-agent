@@ -14,7 +14,7 @@ except ImportError:  # pragma: no cover
     load_dotenv = None
 
 APP_NAME = "面试陪练 Agent"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT_DIR / ".env"
@@ -31,6 +31,13 @@ DEFAULT_DATABASE_URL = (
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_MODEL = "deepseek-chat"
 MOCK_MODEL = "mock-interviewer"
+
+DEFAULT_LOG_LEVEL = "INFO"
+DEFAULT_LOG_FORMAT = "text"
+DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
+DEFAULT_LOG_BACKUP_COUNT = 5
+_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+_LOG_FORMATS = ("text", "json")
 
 
 def load_env() -> None:
@@ -54,6 +61,47 @@ def app_port() -> int:
         return int(os.getenv("APP_PORT") or DEFAULT_PORT)
     except ValueError:
         return DEFAULT_PORT
+
+
+def log_level() -> str:
+    """日志级别（DEBUG / INFO / WARNING / ERROR / CRITICAL），非法值回退 INFO。"""
+    load_env()
+    value = (os.getenv("LOG_LEVEL") or DEFAULT_LOG_LEVEL).strip().upper()
+    return value if value in _LOG_LEVELS else DEFAULT_LOG_LEVEL
+
+
+def log_format() -> str:
+    """日志格式：text（默认，便于本地阅读）或 json（便于日志采集）。"""
+    load_env()
+    value = (os.getenv("LOG_FORMAT") or DEFAULT_LOG_FORMAT).strip().lower()
+    return value if value in _LOG_FORMATS else DEFAULT_LOG_FORMAT
+
+
+def log_file() -> str:
+    """日志文件路径；显式设置 LOG_FILE 为空串时关闭文件输出，仅打印到控制台。"""
+    load_env()
+    raw = os.getenv("LOG_FILE")
+    if raw is None:
+        return str(ROOT_DIR / "logs" / "app.log")
+    return raw.strip()
+
+
+def _int_env(name: str, default: int, minimum: int) -> int:
+    try:
+        value = int(os.getenv(name) or default)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def log_max_bytes() -> int:
+    load_env()
+    return _int_env("LOG_MAX_BYTES", DEFAULT_LOG_MAX_BYTES, 1024)
+
+
+def log_backup_count() -> int:
+    load_env()
+    return _int_env("LOG_BACKUP_COUNT", DEFAULT_LOG_BACKUP_COUNT, 0)
 
 
 def llm_settings() -> Dict[str, object]:
