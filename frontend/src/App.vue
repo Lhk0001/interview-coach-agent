@@ -263,6 +263,26 @@ async function onChangePassword() {
   }
 }
 
+async function onDeleteAccount() {
+  if (busy.value) return
+  if (
+    !window.confirm(
+      '确定注销当前账号吗？该账号的全部面试记录与自定义 API Key 将被永久删除，且不可恢复。'
+    )
+  ) {
+    return
+  }
+  error.value = ''
+  try {
+    await api.deleteAccount()
+    window.alert('账号已注销')
+    resetState()
+    health.value = null
+  } catch (e) {
+    if (e.status !== 401) showError(e.message)
+  }
+}
+
 function onUnauthorized() {
   resetState()
   health.value = null
@@ -351,6 +371,9 @@ onUnmounted(() => {
         <div class="user-actions">
           <button type="button" class="logout-btn" :disabled="!!busy" @click="onChangePassword">
             改密
+          </button>
+          <button type="button" class="logout-btn" :disabled="!!busy" @click="onDeleteAccount">
+            注销
           </button>
           <button type="button" class="logout-btn" :disabled="!!busy" @click="onLogout">退出</button>
         </div>

@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.orm import Session
 
@@ -181,6 +181,25 @@ def update_user_password(user_id: str, password_hash: str) -> bool:
         if row is None:
             return False
         row.password_hash = password_hash
+    return True
+
+
+def delete_user(user_id: str) -> bool:
+    """注销账号：显式清理会话/消息/评估/报告与登录令牌后删除用户，返回是否成功。
+
+    显式逐层删除而非仅依赖外键级联，保证在旧库外键迁移失败的情况下也能彻底清理。
+    """
+    with _scope() as session:
+        user = session.get(UserModel, user_id)
+        if user is None:
+            return False
+        session_ids = select(SessionModel.id).where(SessionModel.user_id == user_id)
+        session.execute(delete(ReportModel).where(ReportModel.session_id.in_(session_ids)))
+        session.execute(delete(EvaluationModel).where(EvaluationModel.session_id.in_(session_ids)))
+        session.execute(delete(MessageModel).where(MessageModel.session_id.in_(session_ids)))
+        session.execute(delete(SessionModel).where(SessionModel.user_id == user_id))
+        session.execute(delete(AuthTokenModel).where(AuthTokenModel.user_id == user_id))
+        session.delete(user)
     return True
 
 

@@ -126,6 +126,28 @@ def test_change_password_flow(app_client):
     assert _login(app_client, "dave", "new-pass-456").status_code == 200
 
 
+def test_delete_account_cleans_up_data(app_client):
+    # 未登录注销返回 401
+    assert app_client.delete("/api/auth/account").status_code == 401
+
+    assert _register(app_client, username="eve", password="eve-pass-123").status_code == 201
+    created = app_client.post("/api/sessions", json={"job_role": "前端工程师", "max_questions": 3})
+    assert created.status_code == 201
+    sid = created.json()["session"]["id"]
+
+    res = app_client.delete("/api/auth/account")
+    assert res.status_code == 200
+    assert res.json()["ok"] is True
+
+    # 注销后登录态失效
+    assert app_client.get("/api/auth/me").status_code == 401
+
+    # 原用户名可重新注册，且历史会话已彻底清理
+    assert _register(app_client, username="eve", password="eve-pass-123").status_code == 201
+    assert app_client.get("/api/sessions").json()["sessions"] == []
+    assert app_client.get(f"/api/sessions/{sid}").status_code == 404
+
+
 def test_password_hashing_uses_scrypt_with_salt():
     stored1 = security.hash_password("secret-123")
     stored2 = security.hash_password("secret-123")

@@ -270,6 +270,18 @@ def change_password(
     return {"ok": True}
 
 
+@app.delete("/api/auth/account")
+def delete_account(response: Response, user: CurrentUser) -> Dict[str, Any]:
+    """注销当前账号：删除用户及全部数据、本地 Key 配置，并清除登录 Cookie。"""
+    user_id = user["id"]
+    username = user["username"]
+    config.clear_runtime_llm_config(user_id)
+    store.delete_user(user_id)
+    auth.clear_auth_cookie(response)
+    logger.info("账号已注销", extra={"user_id": user_id, "username": username})
+    return {"ok": True}
+
+
 # ------------------------------ 接口路由 ------------------------------
 
 
