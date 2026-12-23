@@ -68,6 +68,26 @@ def test_interview_api_flow(client):
     assert client.delete(f"/api/sessions/{sid}").status_code == 404
 
 
+def test_rename_session(client):
+    created = client.post("/api/sessions", json={"job_role": "算法工程师", "max_questions": 3})
+    assert created.status_code == 201
+    sid = created.json()["session"]["id"]
+
+    # 空标题
+    assert client.patch(f"/api/sessions/{sid}", json={"title": "   "}).status_code == 400
+
+    # 正常重命名
+    res = client.patch(f"/api/sessions/{sid}", json={"title": "我的算法岗模拟面试"})
+    assert res.status_code == 200
+    assert res.json()["session"]["title"] == "我的算法岗模拟面试"
+
+    # 详情同步
+    assert client.get(f"/api/sessions/{sid}").json()["session"]["title"] == "我的算法岗模拟面试"
+
+    # 不存在的会话
+    assert client.patch("/api/sessions/not-exist", json={"title": "x"}).status_code == 404
+
+
 def test_api_validation_errors(client):
     assert client.post("/api/sessions", json={"job_role": "   "}).status_code == 400
     assert client.post("/api/sessions/not-exist/answer", json={"content": "x"}).status_code == 404

@@ -23,7 +23,14 @@ from .logging_config import (
     set_request_id,
     setup_logging,
 )
-from .schemas import AnswerIn, AuthIn, ChangePasswordIn, LlmConfigIn, SessionCreate
+from .schemas import (
+    AnswerIn,
+    AuthIn,
+    ChangePasswordIn,
+    LlmConfigIn,
+    SessionCreate,
+    SessionRenameIn,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -405,6 +412,20 @@ def delete_session(session_id: str, user: CurrentUser) -> Dict[str, Any]:
     if not store.delete_session(session_id, user["id"]):
         raise HTTPException(status_code=404, detail="会话不存在或已被删除")
     return {"ok": True}
+
+
+@app.patch("/api/sessions/{session_id}")
+def rename_session(
+    session_id: str, payload: SessionRenameIn, user: CurrentUser
+) -> Dict[str, Any]:
+    """重命名会话标题（仅本人会话可改）。"""
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="会话标题不能为空")
+    updated = store.update_session(session_id, user["id"], title=title)
+    if not updated:
+        raise HTTPException(status_code=404, detail="会话不存在或已被删除")
+    return {"session": updated}
 
 
 @app.post("/api/sessions/{session_id}/answer")

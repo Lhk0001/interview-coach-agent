@@ -14,6 +14,12 @@ class SessionCreate(BaseModel):
     jd_text: str = Field(default="", max_length=6000)
 
 
+class SessionRenameIn(BaseModel):
+    """会话重命名请求体。"""
+
+    title: str = Field(min_length=1, max_length=120)
+
+
 class AnswerIn(BaseModel):
     content: str = Field(min_length=1, max_length=8000)
 

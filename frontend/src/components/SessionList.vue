@@ -3,7 +3,7 @@ defineProps({
   sessions: { type: Array, default: () => [] },
   activeId: { type: String, default: '' },
 })
-defineEmits(['open', 'delete'])
+defineEmits(['open', 'delete', 'rename'])
 
 function statusText(status) {
   if (status === 'finished') return '已完成'
@@ -32,15 +32,26 @@ function statusText(status) {
           </span>
           <span class="history-time">{{ item.updated_at }}</span>
         </div>
-        <button
-          type="button"
-          class="icon-btn"
-          title="删除记录"
-          aria-label="删除记录"
-          @click.stop="$emit('delete', item.id)"
-        >
-          ×
-        </button>
+        <div class="history-actions">
+          <button
+            type="button"
+            class="icon-btn"
+            title="重命名"
+            aria-label="重命名"
+            @click.stop="$emit('rename', item)"
+          >
+            ✎
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            title="删除记录"
+            aria-label="删除记录"
+            @click.stop="$emit('delete', item.id)"
+          >
+            ×
+          </button>
+        </div>
       </li>
     </ul>
   </div>

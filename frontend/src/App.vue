@@ -178,6 +178,27 @@ async function onDelete(id) {
   }
 }
 
+async function onRename(item) {
+  if (busy.value) return
+  const title = window.prompt('请输入新的会话标题', item.title)
+  if (title === null) return
+  const trimmed = (title || '').trim()
+  if (!trimmed) {
+    showError('会话标题不能为空')
+    return
+  }
+  error.value = ''
+  try {
+    const res = await api.renameSession(item.id, trimmed)
+    if (currentSession.value?.id === item.id && detail.value) {
+      detail.value = { ...detail.value, session: res.session }
+    }
+    refreshSessions()
+  } catch (e) {
+    if (e.status !== 401) showError(e.message)
+  }
+}
+
 function onRestart() {
   showReport.value = false
   detail.value = null
@@ -401,6 +422,7 @@ onUnmounted(() => {
         :active-id="currentSession?.id || ''"
         @open="openSession"
         @delete="onDelete"
+        @rename="onRename"
       />
     </aside>
 

@@ -52,6 +52,8 @@ export const api = {
   createSession: (payload) =>
     request('/api/sessions', { method: 'POST', body: JSON.stringify(payload) }),
   deleteSession: (id) => request(`/api/sessions/${id}`, { method: 'DELETE' }),
+  renameSession: (id, title) =>
+    request(`/api/sessions/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   answer: (id, content) =>
     request(`/api/sessions/${id}/answer`, {
       method: 'POST',
