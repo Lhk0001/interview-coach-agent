@@ -1,4 +1,4 @@
-"""集中配置：项目路径、数据目录、服务端口与大模型参数。
+"""集中配置：项目路径、数据库、服务端口与大模型参数。
 
 配置来源优先级：环境变量 > 项目根目录 .env > 代码默认值。
 """
@@ -14,7 +14,7 @@ except ImportError:  # pragma: no cover
     load_dotenv = None
 
 APP_NAME = "面试陪练 Agent"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.3.0"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT_DIR / ".env"
@@ -22,6 +22,11 @@ FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8100
+
+# 默认连接 docker-compose 起的 MySQL（宿主机 3307 -> 容器 3306）
+DEFAULT_DATABASE_URL = (
+    "mysql+pymysql://interview:interview@127.0.0.1:3307/interview_coach?charset=utf8mb4"
+)
 
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_MODEL = "deepseek-chat"
@@ -34,13 +39,10 @@ def load_env() -> None:
         load_dotenv(ENV_FILE, override=False)
 
 
-def data_dir() -> Path:
-    """SQLite 数据目录，可通过 DATA_DIR 覆盖（测试用临时目录隔离）。"""
-    return Path(os.getenv("DATA_DIR") or (ROOT_DIR / "data"))
-
-
-def db_path() -> Path:
-    return data_dir() / "interview.db"
+def database_url() -> str:
+    """MySQL 连接串（SQLAlchemy URL）。未配置 DATABASE_URL 时使用本地默认值。"""
+    load_env()
+    return (os.getenv("DATABASE_URL") or DEFAULT_DATABASE_URL).strip()
 
 
 def app_host() -> str:

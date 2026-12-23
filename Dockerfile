@@ -12,14 +12,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     APP_HOST=0.0.0.0 \
     APP_PORT=8100 \
-    DATA_DIR=/app/data
+    UV_LINK_MODE=copy \
+    PATH="/app/.venv/bin:$PATH"
 WORKDIR /app
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir uv
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev
 COPY backend ./backend
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
-VOLUME ["/app/data"]
 EXPOSE 8100
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/api/health', timeout=3)" || exit 1
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8100"]

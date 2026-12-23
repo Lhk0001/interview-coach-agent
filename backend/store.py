@@ -1,75 +1,17 @@
-"""SQLite 持久化：会话、消息、评估与报告。"""
+"""数据持久化：会话、消息、评估与报告（MySQL + SQLAlchemy）。"""
 from __future__ import annotations
 
-import json
-import sqlite3
-import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional
+from uuid import uuid4
 
-from . import config
+from sqlalchemy import select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.orm import Session
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    job_role TEXT NOT NULL,
-    level TEXT NOT NULL,
-    interview_type TEXT NOT NULL,
-    difficulty TEXT NOT NULL,
-    max_questions INTEGER NOT NULL,
-    resume_text TEXT NOT NULL DEFAULT '',
-    jd_text TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'created',
-    current_index INTEGER NOT NULL DEFAULT 0,
-    followup_count INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    role TEXT NOT NULL,
-    msg_type TEXT NOT NULL,
-    content TEXT NOT NULL,
-    question_index INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS evaluations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    question_index INTEGER NOT NULL,
-    message_id INTEGER NOT NULL,
-    question TEXT NOT NULL DEFAULT '',
-    answer TEXT NOT NULL DEFAULT '',
-    score REAL NOT NULL DEFAULT 0,
-    dimensions TEXT NOT NULL DEFAULT '{}',
-    strengths TEXT NOT NULL DEFAULT '[]',
-    weaknesses TEXT NOT NULL DEFAULT '[]',
-    reference_answer TEXT NOT NULL DEFAULT '',
-    verdict TEXT NOT NULL DEFAULT 'pass',
-    created_at TEXT NOT NULL,
-    UNIQUE (session_id, question_index),
-    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS reports (
-    session_id TEXT PRIMARY KEY,
-    overall_score REAL NOT NULL DEFAULT 0,
-    summary TEXT NOT NULL DEFAULT '',
-    dimensions TEXT NOT NULL DEFAULT '{}',
-    strengths TEXT NOT NULL DEFAULT '[]',
-    weaknesses TEXT NOT NULL DEFAULT '[]',
-    suggestions TEXT NOT NULL DEFAULT '[]',
-    question_summaries TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
-"""
+from . import db
+from .models import EvaluationModel, MessageModel, ReportModel, SessionModel
 
 _SESSION_FIELDS = {
     "title",
@@ -86,114 +28,158 @@ _SESSION_FIELDS = {
 }
 
 
-def now() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+def now() -> datetime:
+    """当前时间（精确到秒，与接口返回的时间字符串一致）。"""
+    return datetime.now().replace(microsecond=0)
+
+
+def _fmt(value: Optional[datetime]) -> str:
+    return value.strftime("%Y-%m-%d %H:%M:%S") if value else ""
 
 
 @contextmanager
-def _connect() -> Iterator[sqlite3.Connection]:
-    # 每次连接时解析数据目录，便于测试通过 DATA_DIR 环境变量隔离
-    config.data_dir().mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(config.db_path()))
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-def _loads(text: Any, default: Any) -> Any:
-    try:
-        return json.loads(text) if text else default
-    except (TypeError, json.JSONDecodeError):
-        return default
+def _scope() -> Iterator[Session]:
+    with db.session_scope() as session:
+        yield session
 
 
 def init_db() -> None:
-    with _connect() as conn:
-        conn.executescript(_SCHEMA)
+    """建表（幂等）。实际实现在 db.init_db。"""
+    db.init_db()
+
+
+# ------------------------------ 行 -> 字典 ------------------------------
+
+
+def _session_dict(row: SessionModel) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "title": row.title,
+        "job_role": row.job_role,
+        "level": row.level,
+        "interview_type": row.interview_type,
+        "difficulty": row.difficulty,
+        "max_questions": int(row.max_questions),
+        "resume_text": row.resume_text or "",
+        "jd_text": row.jd_text or "",
+        "status": row.status,
+        "current_index": int(row.current_index),
+        "followup_count": int(row.followup_count),
+        "created_at": _fmt(row.created_at),
+        "updated_at": _fmt(row.updated_at),
+    }
+
+
+def _message_dict(row: MessageModel) -> Dict[str, Any]:
+    return {
+        "id": int(row.id),
+        "session_id": row.session_id,
+        "role": row.role,
+        "msg_type": row.msg_type,
+        "content": row.content,
+        "question_index": int(row.question_index),
+        "created_at": _fmt(row.created_at),
+    }
+
+
+def _evaluation_dict(row: EvaluationModel) -> Dict[str, Any]:
+    return {
+        "id": int(row.id),
+        "session_id": row.session_id,
+        "question_index": int(row.question_index),
+        "message_id": int(row.message_id),
+        "question": row.question or "",
+        "answer": row.answer or "",
+        "score": float(row.score),
+        "dimensions": row.dimensions or {},
+        "strengths": row.strengths or [],
+        "weaknesses": row.weaknesses or [],
+        "reference_answer": row.reference_answer or "",
+        "verdict": row.verdict,
+        "created_at": _fmt(row.created_at),
+    }
+
+
+def _report_dict(row: ReportModel) -> Dict[str, Any]:
+    return {
+        "session_id": row.session_id,
+        "overall_score": float(row.overall_score),
+        "summary": row.summary or "",
+        "dimensions": row.dimensions or {},
+        "strengths": row.strengths or [],
+        "weaknesses": row.weaknesses or [],
+        "suggestions": row.suggestions or [],
+        "question_summaries": row.question_summaries or [],
+        "created_at": _fmt(row.created_at),
+    }
 
 
 # ----------------------------- sessions -----------------------------
 
 
 def create_session(data: Dict[str, Any]) -> Dict[str, Any]:
-    sid = uuid.uuid4().hex[:12]
     ts = now()
-    title = data.get("title") or f"{data['job_role']} · {data['interview_type']}"
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO sessions
-                (id, title, job_role, level, interview_type, difficulty, max_questions,
-                 resume_text, jd_text, status, current_index, followup_count, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-            """,
-            (
-                sid,
-                title,
-                data["job_role"],
-                data["level"],
-                data["interview_type"],
-                data["difficulty"],
-                int(data["max_questions"]),
-                data.get("resume_text") or "",
-                data.get("jd_text") or "",
-                data.get("status") or "created",
-                ts,
-                ts,
-            ),
-        )
-    return get_session(sid)  # type: ignore[return-value]
+    row = SessionModel(
+        id=uuid4().hex[:12],
+        title=data.get("title") or f"{data['job_role']} · {data['interview_type']}",
+        job_role=data["job_role"],
+        level=data["level"],
+        interview_type=data["interview_type"],
+        difficulty=data["difficulty"],
+        max_questions=int(data["max_questions"]),
+        resume_text=data.get("resume_text") or "",
+        jd_text=data.get("jd_text") or "",
+        status=data.get("status") or "created",
+        current_index=0,
+        followup_count=0,
+        created_at=ts,
+        updated_at=ts,
+    )
+    with _scope() as session:
+        session.add(row)
+        session.flush()
+        result = _session_dict(row)
+    return result
 
 
 def get_session(session_id: str) -> Optional[Dict[str, Any]]:
-    with _connect() as conn:
-        row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-    return dict(row) if row else None
+    with _scope() as session:
+        row = session.get(SessionModel, session_id)
+        return _session_dict(row) if row else None
 
 
 def list_sessions(limit: int = 50) -> List[Dict[str, Any]]:
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?", (limit,)
-        ).fetchall()
-    return [dict(row) for row in rows]
+    with _scope() as session:
+        rows = session.scalars(
+            select(SessionModel).order_by(SessionModel.updated_at.desc()).limit(limit)
+        ).all()
+        return [_session_dict(row) for row in rows]
 
 
 def update_session(session_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
-    updates = {k: v for k, v in fields.items() if k in _SESSION_FIELDS}
-    if updates:
-        updates["updated_at"] = now()
-        clause = ", ".join(f"{key} = ?" for key in updates)
-        with _connect() as conn:
-            conn.execute(
-                f"UPDATE sessions SET {clause} WHERE id = ?",
-                (*updates.values(), session_id),
-            )
-    return get_session(session_id)
+    updates = {key: value for key, value in fields.items() if key in _SESSION_FIELDS}
+    with _scope() as session:
+        row = session.get(SessionModel, session_id)
+        if row is None:
+            return None
+        if updates:
+            for key, value in updates.items():
+                setattr(row, key, value)
+            row.updated_at = now()
+        return _session_dict(row)
 
 
 def delete_session(session_id: str) -> bool:
-    with _connect() as conn:
-        exists = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
-        if not exists:
+    """删除会话；messages / evaluations / reports 依赖 InnoDB 外键级联删除。"""
+    with _scope() as session:
+        row = session.get(SessionModel, session_id)
+        if row is None:
             return False
-        for table in ("reports", "evaluations", "messages"):
-            conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
-        conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        session.delete(row)
     return True
 
 
 # ----------------------------- messages -----------------------------
-
-
-def _message(row: sqlite3.Row) -> Dict[str, Any]:
-    return dict(row)
 
 
 def add_message(
@@ -204,45 +190,48 @@ def add_message(
     question_index: int = 0,
 ) -> Dict[str, Any]:
     ts = now()
-    with _connect() as conn:
-        cur = conn.execute(
-            """INSERT INTO messages (session_id, role, msg_type, content, question_index, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (session_id, role, msg_type, content, int(question_index), ts),
+    row = MessageModel(
+        session_id=session_id,
+        role=role,
+        msg_type=msg_type,
+        content=content,
+        question_index=int(question_index),
+        created_at=ts,
+    )
+    with _scope() as session:
+        session.add(row)
+        session.execute(
+            update(SessionModel).where(SessionModel.id == session_id).values(updated_at=ts)
         )
-        mid = cur.lastrowid
-        conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (ts, session_id))
-    return get_message(int(mid))  # type: ignore[arg-type]
+        session.flush()
+        result = _message_dict(row)
+    return result
 
 
 def get_message(message_id: int) -> Optional[Dict[str, Any]]:
-    with _connect() as conn:
-        row = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
-    return _message(row) if row else None
+    with _scope() as session:
+        row = session.get(MessageModel, int(message_id))
+        return _message_dict(row) if row else None
 
 
 def delete_message(message_id: int) -> None:
-    with _connect() as conn:
-        conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+    with _scope() as session:
+        row = session.get(MessageModel, int(message_id))
+        if row is not None:
+            session.delete(row)
 
 
 def list_messages(session_id: str) -> List[Dict[str, Any]]:
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,)
-        ).fetchall()
-    return [_message(row) for row in rows]
+    with _scope() as session:
+        rows = session.scalars(
+            select(MessageModel)
+            .where(MessageModel.session_id == session_id)
+            .order_by(MessageModel.id.asc())
+        ).all()
+        return [_message_dict(row) for row in rows]
 
 
 # ---------------------------- evaluations ----------------------------
-
-
-def _evaluation(row: sqlite3.Row) -> Dict[str, Any]:
-    data = dict(row)
-    data["dimensions"] = _loads(data.get("dimensions"), {})
-    data["strengths"] = _loads(data.get("strengths"), [])
-    data["weaknesses"] = _loads(data.get("weaknesses"), [])
-    return data
 
 
 def save_evaluation(
@@ -253,104 +242,85 @@ def save_evaluation(
     answer: str,
     evaluation: Dict[str, Any],
 ) -> Dict[str, Any]:
-    ts = now()
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO evaluations
-                (session_id, question_index, message_id, question, answer, score,
-                 dimensions, strengths, weaknesses, reference_answer, verdict, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session_id, question_index) DO UPDATE SET
-                message_id = excluded.message_id,
-                question = excluded.question,
-                answer = excluded.answer,
-                score = excluded.score,
-                dimensions = excluded.dimensions,
-                strengths = excluded.strengths,
-                weaknesses = excluded.weaknesses,
-                reference_answer = excluded.reference_answer,
-                verdict = excluded.verdict,
-                created_at = excluded.created_at
-            """,
-            (
-                session_id,
-                int(question_index),
-                int(message_id),
-                question or "",
-                answer or "",
-                float(evaluation.get("score", 0)),
-                json.dumps(evaluation.get("dimensions") or {}, ensure_ascii=False),
-                json.dumps(evaluation.get("strengths") or [], ensure_ascii=False),
-                json.dumps(evaluation.get("weaknesses") or [], ensure_ascii=False),
-                evaluation.get("reference_answer") or "",
-                evaluation.get("verdict") or "pass",
-                ts,
-            ),
-        )
+    """按 (session_id, question_index) upsert：MySQL ON DUPLICATE KEY UPDATE。"""
+    values = {
+        "session_id": session_id,
+        "question_index": int(question_index),
+        "message_id": int(message_id),
+        "question": question or "",
+        "answer": answer or "",
+        "score": float(evaluation.get("score", 0)),
+        "dimensions": evaluation.get("dimensions") or {},
+        "strengths": list(evaluation.get("strengths") or []),
+        "weaknesses": list(evaluation.get("weaknesses") or []),
+        "reference_answer": evaluation.get("reference_answer") or "",
+        "verdict": evaluation.get("verdict") or "pass",
+        "created_at": now(),
+    }
+    stmt = mysql_insert(EvaluationModel).values(**values)
+    stmt = stmt.on_duplicate_key_update(
+        message_id=stmt.inserted.message_id,
+        question=stmt.inserted.question,
+        answer=stmt.inserted.answer,
+        score=stmt.inserted.score,
+        dimensions=stmt.inserted.dimensions,
+        strengths=stmt.inserted.strengths,
+        weaknesses=stmt.inserted.weaknesses,
+        reference_answer=stmt.inserted.reference_answer,
+        verdict=stmt.inserted.verdict,
+        created_at=stmt.inserted.created_at,
+    )
+    with _scope() as session:
+        session.execute(stmt)
     return get_evaluation(session_id, question_index)  # type: ignore[return-value]
 
 
 def get_evaluation(session_id: str, question_index: int) -> Optional[Dict[str, Any]]:
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM evaluations WHERE session_id = ? AND question_index = ?",
-            (session_id, int(question_index)),
-        ).fetchone()
-    return _evaluation(row) if row else None
+    with _scope() as session:
+        row = session.scalars(
+            select(EvaluationModel).where(
+                EvaluationModel.session_id == session_id,
+                EvaluationModel.question_index == int(question_index),
+            )
+        ).first()
+        return _evaluation_dict(row) if row else None
 
 
 def list_evaluations(session_id: str) -> List[Dict[str, Any]]:
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM evaluations WHERE session_id = ? ORDER BY question_index ASC",
-            (session_id,),
-        ).fetchall()
-    return [_evaluation(row) for row in rows]
+    with _scope() as session:
+        rows = session.scalars(
+            select(EvaluationModel)
+            .where(EvaluationModel.session_id == session_id)
+            .order_by(EvaluationModel.question_index.asc())
+        ).all()
+        return [_evaluation_dict(row) for row in rows]
 
 
 # ------------------------------ reports ------------------------------
 
 
-def _report(row: sqlite3.Row) -> Dict[str, Any]:
-    data = dict(row)
-    data["dimensions"] = _loads(data.get("dimensions"), {})
-    data["strengths"] = _loads(data.get("strengths"), [])
-    data["weaknesses"] = _loads(data.get("weaknesses"), [])
-    data["suggestions"] = _loads(data.get("suggestions"), [])
-    data["question_summaries"] = _loads(data.get("question_summaries"), [])
-    return data
-
-
 def save_report(session_id: str, report: Dict[str, Any]) -> Dict[str, Any]:
-    ts = now()
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO reports
-                (session_id, overall_score, summary, dimensions, strengths, weaknesses,
-                 suggestions, question_summaries, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                session_id,
-                float(report.get("overall_score", 0)),
-                report.get("summary") or "",
-                json.dumps(report.get("dimensions") or {}, ensure_ascii=False),
-                json.dumps(report.get("strengths") or [], ensure_ascii=False),
-                json.dumps(report.get("weaknesses") or [], ensure_ascii=False),
-                json.dumps(report.get("suggestions") or [], ensure_ascii=False),
-                json.dumps(report.get("question_summaries") or [], ensure_ascii=False),
-                ts,
-            ),
-        )
+    """保存报告（session_id 主键：不存在则插入，存在则更新）。"""
+    row = ReportModel(
+        session_id=session_id,
+        overall_score=float(report.get("overall_score", 0)),
+        summary=report.get("summary") or "",
+        dimensions=report.get("dimensions") or {},
+        strengths=list(report.get("strengths") or []),
+        weaknesses=list(report.get("weaknesses") or []),
+        suggestions=list(report.get("suggestions") or []),
+        question_summaries=list(report.get("question_summaries") or []),
+        created_at=now(),
+    )
+    with _scope() as session:
+        session.merge(row)
     return get_report(session_id)  # type: ignore[return-value]
 
 
 def get_report(session_id: str) -> Optional[Dict[str, Any]]:
-    with _connect() as conn:
-        row = conn.execute("SELECT * FROM reports WHERE session_id = ?", (session_id,)).fetchone()
-    return _report(row) if row else None
+    with _scope() as session:
+        row = session.get(ReportModel, session_id)
+        return _report_dict(row) if row else None
 
 
 # ------------------------------ 聚合读 ------------------------------

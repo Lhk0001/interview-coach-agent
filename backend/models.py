@@ -1,0 +1,111 @@
+"""SQLAlchemy ORM 模型（MySQL 8 / InnoDB / utf8mb4）。"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import JSON, BigInteger, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+# 每张表的 MySQL 建表参数
+MYSQL_TABLE_ARGS = {
+    "mysql_engine": "InnoDB",
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_unicode_ci",
+}
+
+
+class Base(DeclarativeBase):
+    """所有 ORM 模型的基类。"""
+
+
+class SessionModel(Base):
+    """面试会话：配置、状态与进度。"""
+
+    __tablename__ = "sessions"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    job_role: Mapped[str] = mapped_column(String(64), nullable=False)
+    level: Mapped[str] = mapped_column(String(16), nullable=False)
+    interview_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    difficulty: Mapped[str] = mapped_column(String(16), nullable=False)
+    max_questions: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    resume_text: Mapped[str] = mapped_column(Text, nullable=False)
+    jd_text: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="created")
+    current_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    followup_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class MessageModel(Base):
+    """对话消息流水：开场、题干、追问、回答、提示、跳过。"""
+
+    __tablename__ = "messages"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    msg_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    question_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class EvaluationModel(Base):
+    """逐题评估：同一会话同一题号仅保留最新一条（唯一约束 + upsert）。"""
+
+    __tablename__ = "evaluations"
+    __table_args__ = (
+        UniqueConstraint("session_id", "question_index", name="uq_evaluations_session_question"),
+        MYSQL_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    question_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    answer: Mapped[str] = mapped_column(Text, nullable=False)
+    score: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    dimensions: Mapped[Any] = mapped_column(JSON, nullable=False)
+    strengths: Mapped[Any] = mapped_column(JSON, nullable=False)
+    weaknesses: Mapped[Any] = mapped_column(JSON, nullable=False)
+    reference_answer: Mapped[str] = mapped_column(Text, nullable=False)
+    verdict: Mapped[str] = mapped_column(String(16), nullable=False, default="pass")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class ReportModel(Base):
+    """面试复盘报告：每个会话一条。"""
+
+    __tablename__ = "reports"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    session_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    overall_score: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    dimensions: Mapped[Any] = mapped_column(JSON, nullable=False)
+    strengths: Mapped[Any] = mapped_column(JSON, nullable=False)
+    weaknesses: Mapped[Any] = mapped_column(JSON, nullable=False)
+    suggestions: Mapped[Any] = mapped_column(JSON, nullable=False)
+    question_summaries: Mapped[Any] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

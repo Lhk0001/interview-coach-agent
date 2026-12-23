@@ -2,6 +2,25 @@
 
 本项目遵循语义化版本（SemVer）与 Keep a Changelog 格式。
 
+## [0.3.0] - 2026-12-23
+
+### Changed
+
+- 依赖与虚拟环境改用 **uv** 管理：`pyproject.toml`（runtime 依赖 + `[dependency-groups] dev`）+ `uv.lock` + `.python-version`
+- 移除 `requirements.txt` 与 `requirements-dev.txt`
+- `run.bat`、`Dockerfile`、CI 全部改为 `uv sync` / `uv run` 流程（镜像中使用 `uv sync --frozen --no-dev`）
+
+## [0.2.0] - 2026-12-23
+
+### Changed
+
+- **存储层迁移到 MySQL 8**：移除 SQLite，改用 SQLAlchemy 2.0 ORM + PyMySQL，数据表使用 InnoDB / utf8mb4
+- 新增 `backend/models.py`（ORM 模型，JSON 列、外键级联、唯一约束）与 `backend/db.py`（引擎、事务、建库建表）
+- 配置项 `DATA_DIR` 替换为 `DATABASE_URL`（默认指向 docker compose 的 MySQL：`127.0.0.1:3307/interview_coach`）
+- `docker-compose.yml` 新增 `mysql:8.0` 服务（健康检查 + 初始化脚本），应用依赖其就绪后启动
+- `run.bat` 新增 MySQL 检查与自动启动步骤；新增 `scripts/init_db.py`、`scripts/mysql/init/01-init.sql`
+- pytest 改为连接独立 MySQL 测试库 `interview_coach_test`，CI 增加 MySQL service 容器
+
 ## [0.1.0] - 2026-12-23
 
 ### Added

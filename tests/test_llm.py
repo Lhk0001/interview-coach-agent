@@ -44,3 +44,13 @@ def test_build_llm_uses_real_settings_when_key_present(monkeypatch):
 def test_mock_client_chat_raises():
     with pytest.raises(LLMError):
         LLMClient().chat([{"role": "user", "content": "hi"}])
+
+
+def test_database_url_uses_env(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "mysql+pymysql://u:p@localhost:3306/custom?charset=utf8mb4")
+    assert config.database_url() == "mysql+pymysql://u:p@localhost:3306/custom?charset=utf8mb4"
+
+
+def test_default_database_url_is_mysql():
+    assert config.DEFAULT_DATABASE_URL.startswith("mysql+pymysql://")
+    assert "charset=utf8mb4" in config.DEFAULT_DATABASE_URL

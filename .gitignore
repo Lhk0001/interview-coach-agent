@@ -9,12 +9,9 @@ venv/
 .coverage
 htmlcov/
 
-# 环境变量与本地数据（不要提交真实 API Key 与数据库）
+# 环境变量（不要提交真实 API Key 与数据库密码）
 .env
 .env.local
-data/
-*.db
-*.sqlite3
 
 # 前端
 frontend/node_modules/

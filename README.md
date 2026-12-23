@@ -5,7 +5,7 @@
 
 > 随时陪你练面试的 AI 面试官：按岗位与级别出题、根据回答追问、逐题打分点评、结束后生成复盘报告。
 
-后端 **Python + FastAPI**，前端 **Vue 3 + Vite**，数据落盘 **SQLite**，大模型走 **OpenAI 兼容接口**。不填 API Key 也能以 **Mock 模式**完整跑通全流程（适合演示和本地体验）。
+后端 **Python + FastAPI**，前端 **Vue 3 + Vite**，数据落盘 **MySQL 8**（SQLAlchemy 2.0 + PyMySQL），依赖与环境由 **uv** 统一管理（`pyproject.toml` + `uv.lock`），大模型走 **OpenAI 兼容接口**。不填 API Key 也能以 **Mock 模式**完整跑通全流程（适合演示和本地体验）。
 
 ## 功能特性（简单版）
 
@@ -21,12 +21,13 @@
 
 | 层 | 选型 |
 |---|---|
-| 后端 | Python 3.10+ · FastAPI · Uvicorn · Pydantic v2 |
+| 运行环境与依赖 | uv（`pyproject.toml` + `uv.lock`，依赖分 runtime / dev 组）|
+| 后端 | Python 3.11 · FastAPI · Uvicorn · Pydantic v2 |
+| 数据库 | MySQL 8.0（InnoDB / utf8mb4）· SQLAlchemy 2.0 ORM · PyMySQL |
 | 大模型 | OpenAI 兼容接口（DeepSeek / 通义千问 / OpenAI / 本地 Ollama） |
-| 存储 | SQLite（标准库 `sqlite3`，零额外依赖） |
 | 前端 | Vue 3（`<script setup>`）· Vite 5 · 原生 CSS |
-| 测试与质量 | pytest · ruff · 端到端冒烟脚本 · GitHub Actions |
-| 部署 | `run.bat` 一键启动 · Docker 多阶段构建 · docker-compose |
+| 测试与质量 | pytest · ruff · 端到端冒烟脚本 · GitHub Actions（uv + MySQL service） |
+| 部署 | `run.bat` 一键启动 · Docker 多阶段构建 · docker-compose（app + mysql） |
 
 ## 目录结构
 
@@ -37,8 +38,10 @@ interview-coach-agent/
 │   ├── agent.py                # InterviewAgent 状态机编排
 │   ├── prompts.py              # 人设、提示词模板、预设、Mock 题库
 │   ├── llm.py                  # OpenAI 兼容封装 + JSON 解析
-│   ├── store.py                # SQLite 持久化
-│   ├── config.py               # 集中配置（路径/端口/LLM 参数）
+│   ├── store.py                # 数据读写：会话 / 消息 / 评估 / 报告
+│   ├── db.py                   # SQLAlchemy 引擎、事务、建库建表
+│   ├── models.py               # ORM 模型（4 张 MySQL 表）
+│   ├── config.py               # 集中配置（路径 / 端口 / 数据库 / LLM）
 │   └── schemas.py              # 请求体模型
 ├── frontend/                   # Vue 3 + Vite 前端
 │   ├── src/
@@ -48,18 +51,21 @@ interview-coach-agent/
 │   │   └── components/         # SessionForm / SessionList / ChatPanel / EvalCard / ReportDrawer
 │   ├── vite.config.js
 │   └── package.json
-├── tests/                      # pytest：单元 / 流程 / 接口测试
+├── tests/                      # pytest：单元 / 流程 / 接口测试（MySQL 测试库）
 ├── scripts/
-│   └── smoke_test.py           # 端到端冒烟测试（真实 HTTP）
+│   ├── smoke_test.py           # 端到端冒烟测试（真实 HTTP）
+│   ├── init_db.py              # 初始化数据库与数据表（幂等）
+│   └── mysql/init/01-init.sql  # MySQL 首次启动建库 / 授权脚本（供 docker compose 挂载）
 ├── docs/
 │   ├── architecture.md         # 架构、状态机、数据模型、提示词设计
 │   └── api.md                  # 接口文档与示例
-├── .github/workflows/ci.yml    # CI：ruff + pytest + 冒烟 + 前端构建
-├── .env.example                # 大模型配置样例
+├── .github/workflows/ci.yml    # CI：uv sync + ruff + pytest + 冒烟 + 前端构建
+├── .env.example                # 大模型与数据库配置样例
+├── .python-version             # Python 版本约束（3.11）
+├── pyproject.toml              # 项目元数据 + 依赖（含 dev 分组）+ pytest / ruff 配置
+├── uv.lock                     # 锁文件（保证依赖可复现）
 ├── .editorconfig / .gitattributes / .gitignore / .dockerignore
 ├── Dockerfile / docker-compose.yml
-├── pyproject.toml              # 项目元数据 + pytest / ruff 配置
-├── requirements.txt / requirements-dev.txt
 ├── run.bat                     # Windows 一键启动
 ├── CHANGELOG.md
 └── LICENSE
@@ -69,21 +75,35 @@ interview-coach-agent/
 
 ### 环境要求
 
-- Python 3.10+（推荐 3.11）
+- **uv**：负责安装 Python、创建 `.venv` 与同步依赖（[安装方式](https://docs.astral.sh/uv/getting-started/installation/)）：
+  ```powershell
+  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+  ```
 - Node.js 18+
-- 可选：`uv`（有则更快创建虚拟环境，没有自动回退 `python -m venv`）
+- MySQL 8.0+：最简单的方式是用项目自带 `docker-compose.yml` 启动（需要 Docker Desktop）；也可以使用你自己已有的 MySQL 实例（见下文「使用自己的 MySQL」）
+
+> 数据库默认连接 **127.0.0.1:3307** 上的 `interview_coach` 库（对应 compose 中 mysql 容器的 3306 端口映射到宿主机 3307，避免与本机已有 MySQL 3306 冲突）。
 
 ### 一键启动（Windows）
 
-双击根目录 `run.bat`：自动创建 `.venv` → 安装后端依赖 → 安装前端依赖（首次）→ 启动后端（8100）与前端（5173）→ 打开浏览器。
+双击根目录 `run.bat`，脚本会自动：
+
+1. 检查 uv（未安装时尝试 `pip install uv`）
+2. `uv sync`：创建 `.venv` 并按 `uv.lock` 安装依赖
+3. 检查 MySQL 连接并初始化数据表；若连不上且本机有 Docker，会尝试 `docker compose up -d mysql` 并等待就绪
+4. 首次安装前端依赖
+5. 启动后端（8100）与前端（5173）并打开浏览器
 
 ### 手动启动
 
 ```powershell
+# 0) 启动 MySQL（首次会自动建库、建用户、授权并创建测试库）
+docker compose up -d mysql
+
 # 1) 后端（项目根目录）
-uv venv --python 3.11 .venv
-uv pip install -r requirements.txt --python .venv/Scripts/python.exe
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8100 --reload
+uv sync                                  # 创建 .venv 并安装依赖（含 dev 分组）
+uv run python scripts/init_db.py         # 建库（如权限允许）+ 建表，可重复执行
+uv run uvicorn backend.main:app --host 127.0.0.1 --port 8100 --reload
 
 # 2) 前端（另开终端）
 cd frontend
@@ -95,7 +115,26 @@ npm run dev
 - 后端端口可用环境变量 `APP_PORT` 覆盖；Vite 代理目标可用 `VITE_API_TARGET` 覆盖
 - 也可以 `cd frontend && npm run build`，构建产物由后端直接托管，访问 <http://127.0.0.1:8100>
 
-### Docker 启动
+### 使用自己的 MySQL
+
+```sql
+CREATE DATABASE `interview_coach` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE `interview_coach_test` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'interview'@'%' IDENTIFIED BY 'interview';
+GRANT ALL PRIVILEGES ON `interview_coach`.* TO 'interview'@'%';
+GRANT ALL PRIVILEGES ON `interview_coach_test`.* TO 'interview'@'%';
+FLUSH PRIVILEGES;
+```
+
+然后复制 `.env.example` 为 `.env`，把 `DATABASE_URL` 改为你的地址（示例端口 3306）：
+
+```dotenv
+DATABASE_URL=mysql+pymysql://interview:interview@127.0.0.1:3306/interview_coach?charset=utf8mb4
+```
+
+再执行 `uv run python scripts/init_db.py` 建表即可（建表幂等，应用启动时也会自动检查建表）。
+
+### Docker 启动（app + mysql）
 
 ```powershell
 # 可选：先在项目根目录建好 .env（不建则默认 Mock 模式）
@@ -103,7 +142,7 @@ docker compose up -d --build
 # 访问 http://localhost:8100
 ```
 
-镜像内为多阶段构建：Node 构建前端，Python 运行后端并托管前端产物；数据持久化在命名卷 `interview-data`。
+`docker-compose.yml` 包含两个服务：`mysql`（MySQL 8.0，数据持久化到命名卷 `mysql-data`，初始化脚本自动建 `interview_coach` 与测试库）和 `app`（多阶段构建：Node 构建前端 → Python 镜像内通过 `uv sync --frozen --no-dev` 安装运行依赖 → 托管前端产物，等待 mysql 健康后启动）。
 
 ## 接入真实大模型
 
@@ -124,22 +163,34 @@ LLM_MODEL=deepseek-chat
 
 - 任意 OpenAI 兼容接口均可：通义千问 `https://dashscope.aliyuncs.com/compatible-mode/v1`、OpenAI `https://api.openai.com/v1`、本地 Ollama 等
 - `LLM_MODE=mock` 强制 Mock，不消耗额度
-- `.env` 已在 `.gitignore` 中，**不要提交 API Key**
+- `.env` 已在 `.gitignore` 中，**不要提交 API Key 或数据库密码**
+
+## 依赖管理（uv）
+
+依赖统一定义在 `pyproject.toml`，锁定版本在 `uv.lock`（两者都提交到仓库），不再单独维护 requirements 文件。
+
+```powershell
+uv sync                    # 按 uv.lock 同步 .venv（含 dev 分组：pytest / httpx / ruff）
+uv sync --no-dev           # 只装运行时依赖（Docker 镜像里使用）
+uv add <包名>              # 新增运行时依赖并更新 lock
+uv add --dev <包名>        # 新增开发依赖并更新 lock
+uv lock --upgrade          # 升级依赖并更新 lock
+uv run <命令>              # 在项目环境中执行命令
+```
 
 ## 开发与测试
 
+> 运行测试前需要 MySQL 可用（`docker compose up -d mysql`）。pytest 会自动连接到 `interview_coach_test` 测试库，每个用例删表重建，不影响业务库数据。
+
 ```powershell
-# 安装开发依赖（含 pytest / httpx / ruff）
-uv pip install -r requirements-dev.txt --python .venv/Scripts/python.exe
-
 # 代码检查
-.\.venv\Scripts\python.exe -m ruff check .
+uv run ruff check .
 
-# 单元 + 流程 + 接口测试（使用临时数据目录，不影响 data/）
-.\.venv\Scripts\python.exe -m pytest
+# 单元 + 流程 + 接口测试（MySQL 测试库，默认 127.0.0.1:3307/interview_coach_test）
+uv run pytest
 
-# 端到端冒烟测试（Mock 模式，真实 HTTP）
-.\.venv\Scripts\python.exe scripts\smoke_test.py
+# 端到端冒烟测试（Mock 模式，真实 HTTP，使用业务库 interview_coach）
+uv run python scripts/smoke_test.py
 
 # 前端构建校验
 cd frontend; npm run build
@@ -149,16 +200,17 @@ cd frontend; npm run build
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
+| `DATABASE_URL` | `mysql+pymysql://interview:interview@127.0.0.1:3307/interview_coach?charset=utf8mb4` | MySQL 连接串（SQLAlchemy URL） |
+| `TEST_DATABASE_URL` | 同上但库名为 `interview_coach_test` | pytest 使用的测试库（CI 用 root 账号） |
 | `LLM_MODE` | `auto` | `auto` 有 Key 用真实模型、无 Key 自动 Mock；`mock` 强制 Mock |
 | `LLM_API_KEY` | 空 | 大模型 API Key |
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口地址 |
 | `LLM_MODEL` | `deepseek-chat` | 模型名 |
 | `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8100` | 后端监听地址与端口 |
-| `DATA_DIR` | `./data` | SQLite 数据目录 |
 
 ## 文档
 
-- [架构设计](docs/architecture.md)：模块职责、状态机、数据模型、提示词与评分设计、测试策略
+- [架构设计](docs/architecture.md)：模块职责、状态机、MySQL 数据模型、提示词与评分设计、测试策略
 - [API 文档](docs/api.md)：接口列表、请求/响应示例、错误约定
 - [更新日志](CHANGELOG.md)
 

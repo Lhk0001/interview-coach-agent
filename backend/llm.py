@@ -51,7 +51,7 @@ class LLMClient:
             try:
                 from openai import OpenAI
             except ImportError as exc:  # pragma: no cover
-                raise LLMError("缺少 openai 依赖，请先执行 pip install -r requirements.txt") from exc
+                raise LLMError("缺少 openai 依赖，请先在项目根目录执行 uv sync") from exc
             self._client = OpenAI(
                 api_key=self.api_key,
                 base_url=self.base_url,
