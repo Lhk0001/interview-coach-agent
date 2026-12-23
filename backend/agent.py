@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from . import prompts, store
 from .llm import LLMClient, LLMError, build_llm
@@ -19,6 +19,12 @@ class AgentError(RuntimeError):
     def __init__(self, message: str, status_code: int = 400) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+def _chunk_text(text: str, size: int = 2) -> Iterator[str]:
+    """把文本按小块切分，用于模拟流式打字机输出。"""
+    for index in range(0, len(text), size):
+        yield text[index : index + size]
 
 
 def _parse_score(value: Any) -> Optional[float]:
@@ -192,6 +198,98 @@ class InterviewAgent:
         )
         return {
             "evaluation": record,
+            "action": action,
+            "detail": self._detail_or_error(session_id, user_id),
+        }
+
+    def stream_answer(
+        self, session_id: str, content: str, user_id: str
+    ) -> Iterator[Dict[str, Any]]:
+        """流式处理回答（SSE 用）。
+
+        事件序列：``evaluation``（评估结果）→ 若干 ``delta``（面试官文本分片）→ ``done``
+        （最终 action 与完整 detail）。文本在生成完成后落库，保证与非流式 ``answer`` 结果一致。
+        """
+        session = self._require_session(session_id, user_id)
+        if session["status"] == "finished":
+            raise AgentError("本次面试已结束，请查看报告或重新开始一场。")
+        if session["status"] != "ongoing":
+            raise AgentError("面试尚未开始。")
+        content = (content or "").strip()
+        if not content:
+            raise AgentError("回答不能为空。")
+
+        q_index = int(session["current_index"])
+        followups_used = int(session["followup_count"])
+        answer_msg = store.add_message(session_id, "candidate", content, "answer", q_index)
+        block = self._question_block(session_id, q_index)
+        question_text = self._question_text(block)
+        qa_text = self._qa_text(block)
+
+        try:
+            if self.llm.mock:
+                evaluation = self._mock_evaluation(session, block, followups_used)
+            else:
+                evaluation = self._llm_evaluation(
+                    session, q_index, qa_text, MAX_FOLLOWUPS - followups_used
+                )
+        except LLMError as exc:
+            store.delete_message(answer_msg["id"])
+            logger.error(
+                "流式评估失败，已回滚回答消息",
+                extra={"session_id": session_id, "question_index": q_index, "error": str(exc)},
+            )
+            raise AgentError(f"评估失败：{exc}", 502) from exc
+
+        if evaluation["verdict"] == "followup" and (
+            followups_used >= MAX_FOLLOWUPS or not evaluation["followup_question"]
+        ):
+            evaluation["verdict"] = "pass"
+            evaluation["followup_question"] = ""
+
+        record = store.save_evaluation(
+            session_id, q_index, answer_msg["id"], question_text, content, evaluation
+        )
+        yield {"type": "evaluation", "data": record}
+
+        if evaluation["verdict"] == "followup":
+            text = evaluation["followup_question"]
+            action = "followup"
+        elif q_index >= int(session["max_questions"]):
+            self._finish(session_id, user_id)
+            yield {
+                "type": "done",
+                "action": "finished",
+                "detail": self._detail_or_error(session_id, user_id),
+            }
+            return
+        else:
+            next_index = q_index + 1
+            text = self._generate_question(session_id, next_index, user_id)
+            action = "next"
+
+        for piece in _chunk_text(text):
+            yield {"type": "delta", "text": piece}
+
+        if action == "followup":
+            store.add_message(session_id, "interviewer", text, "followup", q_index)
+            store.update_session(session_id, user_id, followup_count=followups_used + 1)
+        else:
+            store.add_message(session_id, "interviewer", text, "question", q_index + 1)
+            store.update_session(session_id, user_id, current_index=q_index + 1, followup_count=0)
+
+        logger.info(
+            "流式回答已处理",
+            extra={
+                "user_id": user_id,
+                "session_id": session_id,
+                "question_index": q_index,
+                "action": action,
+                "llm_mode": "mock" if self.llm.mock else "api",
+            },
+        )
+        yield {
+            "type": "done",
             "action": action,
             "detail": self._detail_or_error(session_id, user_id),
         }

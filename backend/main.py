@@ -1,7 +1,9 @@
 """FastAPI 服务入口：接口路由、静态资源托管、访问日志与启动。"""
 from __future__ import annotations
 
+import asyncio
 import copy
+import json
 import logging
 import re
 import time
@@ -10,7 +12,7 @@ from typing import Annotated, Any, Callable, Dict, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import auth, config, db, prompts, security, store
@@ -530,6 +532,29 @@ def answer(session_id: str, payload: AnswerIn, user: CurrentUser) -> Dict[str, A
         payload.content,
         user_id=user_id,
     )
+
+
+@app.post("/api/sessions/{session_id}/answer/stream")
+async def answer_stream(
+    session_id: str, payload: AnswerIn, user: CurrentUser
+) -> StreamingResponse:
+    """流式回答：SSE 依次返回 evaluation（评估）→ delta（打字机分片）→ done（最终详情）。"""
+    user_id = user["id"]
+    agent = get_request_agent(user_id)
+
+    async def event_generator():
+        try:
+            for event in agent.stream_answer(session_id, payload.content, user_id):
+                if event["type"] == "delta":
+                    await asyncio.sleep(0.02)
+                yield (
+                    f"event: {event['type']}\n"
+                    f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                )
+        except AgentError as exc:
+            yield f"event: error\ndata: {json.dumps({'detail': str(exc)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 @app.post("/api/sessions/{session_id}/hint")

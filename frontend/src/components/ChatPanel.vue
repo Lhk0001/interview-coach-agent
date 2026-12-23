@@ -7,6 +7,7 @@ const props = defineProps({
   busy: { type: String, default: '' },
   busyText: { type: String, default: '' },
   draft: { type: String, default: '' },
+  streaming: { type: Object, default: null },
 })
 const emit = defineEmits(['update:draft', 'answer', 'open-report'])
 
@@ -90,7 +91,27 @@ onMounted(scrollToBottom)
         </div>
       </template>
 
-      <div v-if="isInjecting" class="message-row from-interviewer">
+      <div v-if="streaming" class="streaming-block">
+        <div class="message-row from-candidate">
+          <div class="avatar">我</div>
+          <div class="message-col">
+            <div class="bubble">
+              <p class="bubble-text">{{ streaming.answer }}</p>
+            </div>
+            <EvalCard v-if="streaming.evaluation" :evaluation="streaming.evaluation" />
+          </div>
+        </div>
+        <div v-if="streaming.text" class="message-row from-interviewer">
+          <div class="avatar">AI</div>
+          <div class="message-col">
+            <div class="bubble">
+              <p class="bubble-text">{{ streaming.text }}<span class="stream-cursor">▍</span></p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="isInjecting && !streaming" class="message-row from-interviewer">
         <div class="avatar">AI</div>
         <div class="message-col">
           <div class="bubble typing">

@@ -20,6 +20,7 @@ const SESSION_PAGE_SIZE = 20
 const detail = ref(null)
 const draft = ref('')
 const busy = ref('')
+const streaming = ref(null)
 const error = ref('')
 const showReport = ref(false)
 const showLlmSettings = ref(false)
@@ -124,16 +125,27 @@ async function onAnswer(text) {
   if (busy.value || !currentSession.value) return
   busy.value = 'answer'
   error.value = ''
+  streaming.value = { answer: text, text: '', evaluation: null }
   try {
-    const res = await api.answer(currentSession.value.id, text)
-    detail.value = res.detail
-    draft.value = ''
+    await api.answerStream(currentSession.value.id, text, (event) => {
+      if (event.type === 'evaluation') {
+        streaming.value.evaluation = event.data
+      } else if (event.type === 'delta') {
+        streaming.value.text += event.text
+      } else if (event.type === 'done') {
+        detail.value = event.detail
+        draft.value = ''
+        if (event.action === 'finished') showReport.value = true
+      } else if (event.type === 'error') {
+        showError(event.detail)
+      }
+    })
     refreshSessions()
-    if (res.action === 'finished') showReport.value = true
   } catch (e) {
-    showError(e.message)
+    if (e.status !== 401) showError(e.message)
   } finally {
     busy.value = ''
+    streaming.value = null
   }
 }
 
@@ -235,6 +247,7 @@ function resetState() {
   sessionTotal.value = 0
   detail.value = null
   draft.value = ''
+  streaming.value = null
   showReport.value = false
   showLlmSettings.value = false
   llmConfig.value = null
@@ -514,6 +527,7 @@ onUnmounted(() => {
           :detail="detail"
           :busy="busy"
           :busy-text="busyText"
+          :streaming="streaming"
           @answer="onAnswer"
           @open-report="showReport = true"
         />

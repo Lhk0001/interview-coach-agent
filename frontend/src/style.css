@@ -1044,6 +1044,19 @@ button:disabled {
   }
 }
 
+.stream-cursor {
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--brand);
+  animation: stream-blink 1s steps(2, start) infinite;
+}
+
+@keyframes stream-blink {
+  to {
+    visibility: hidden;
+  }
+}
+
 .system-line {
   align-self: center;
   padding: 4px 14px;

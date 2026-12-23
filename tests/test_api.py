@@ -113,6 +113,30 @@ def test_export_report_markdown(client):
     assert client.get("/api/sessions/not-exist/report/export").status_code == 404
 
 
+def test_answer_stream_events(client):
+    created = client.post("/api/sessions", json={"job_role": "测试工程师", "max_questions": 3})
+    sid = created.json()["session"]["id"]
+
+    res = client.post(f"/api/sessions/{sid}/answer/stream", json={"content": "短回答"})
+    assert res.status_code == 200
+    assert "text/event-stream" in res.headers["content-type"]
+    body = res.text
+    assert "event: evaluation" in body
+    assert "event: delta" in body
+    assert "event: done" in body
+
+    # 流式结束后，会话详情应与非流式回答一致（追问消息已落库）
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert any(msg["msg_type"] == "followup" for msg in detail["messages"])
+    assert detail["session"]["followup_count"] == 1
+
+    # 流式接口通过 error 事件返回业务错误（SSE 下 HTTP 状态仍为 200）
+    err = client.post("/api/sessions/not-exist/answer/stream", json={"content": "x"})
+    assert err.status_code == 200
+    assert "event: error" in err.text
+    assert "会话不存在" in err.text
+
+
 def test_api_validation_errors(client):
     assert client.post("/api/sessions", json={"job_role": "   "}).status_code == 400
     assert client.post("/api/sessions/not-exist/answer", json={"content": "x"}).status_code == 404

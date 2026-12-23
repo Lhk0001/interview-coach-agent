@@ -31,6 +31,53 @@ async function request(url, options = {}) {
   return data
 }
 
+async function streamRequest(url, body, onEvent) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok || !response.body) {
+    let data = null
+    try {
+      data = await response.json()
+    } catch (error) {
+      data = null
+    }
+    const detail = data && data.detail
+    const message =
+      typeof detail === 'string' ? detail : `请求失败（${response.status}）`
+    const error = new Error(message)
+    error.status = response.status
+    if (response.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('auth:unauthorized'))
+    }
+    throw error
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let sep
+    while ((sep = buffer.indexOf('\n\n')) !== -1) {
+      const rawEvent = buffer.slice(0, sep)
+      buffer = buffer.slice(sep + 2)
+      const dataLine = rawEvent.split('\n').find((line) => line.startsWith('data: '))
+      if (!dataLine) continue
+      let event = null
+      try {
+        event = JSON.parse(dataLine.slice(6))
+      } catch (error) {
+        continue
+      }
+      onEvent(event)
+    }
+  }
+}
+
 export const api = {
   health: () => request('/api/health'),
   me: () => request('/api/auth/me'),
@@ -66,6 +113,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ content }),
     }),
+  answerStream: (id, content, onEvent) =>
+    streamRequest(`/api/sessions/${id}/answer/stream`, { content }, onEvent),
   hint: (id) => request(`/api/sessions/${id}/hint`, { method: 'POST' }),
   skip: (id) => request(`/api/sessions/${id}/skip`, { method: 'POST' }),
   finish: (id) => request(`/api/sessions/${id}/finish`, { method: 'POST' }),
