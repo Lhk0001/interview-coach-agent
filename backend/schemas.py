@@ -25,6 +25,13 @@ class AuthIn(BaseModel):
     password: str = Field(default="", max_length=128)
 
 
+class ChangePasswordIn(BaseModel):
+    """修改密码请求体：验证旧密码后更新哈希并撤销其他登录令牌。"""
+
+    old_password: str = Field(default="", max_length=128)
+    new_password: str = Field(default="", max_length=128)
+
+
 class LlmConfigIn(BaseModel):
     """登录用户的自定义模型配置：按用户隔离保存，不写库、不落日志明文。"""
 

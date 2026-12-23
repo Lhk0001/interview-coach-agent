@@ -83,6 +83,49 @@ def test_register_validation_and_duplicate(app_client):
     assert "已存在" in dup.json()["detail"]
 
 
+def test_change_password_flow(app_client):
+    assert _register(app_client, username="dave", password="dave-pass-123").status_code == 201
+
+    # 旧密码错误
+    bad = app_client.post(
+        "/api/auth/change-password",
+        json={"old_password": "wrong-pass", "new_password": "new-pass-456"},
+    )
+    assert bad.status_code == 400
+    assert "旧密码" in bad.json()["detail"]
+
+    # 新密码过短
+    short = app_client.post(
+        "/api/auth/change-password",
+        json={"old_password": "dave-pass-123", "new_password": "123"},
+    )
+    assert short.status_code == 400
+
+    # 新密码与旧密码相同
+    same = app_client.post(
+        "/api/auth/change-password",
+        json={"old_password": "dave-pass-123", "new_password": "dave-pass-123"},
+    )
+    assert same.status_code == 400
+
+    # 正常修改
+    ok = app_client.post(
+        "/api/auth/change-password",
+        json={"old_password": "dave-pass-123", "new_password": "new-pass-456"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["ok"] is True
+
+    # 改密后当前会话仍有效（保留当前令牌）
+    assert app_client.get("/api/auth/me").status_code == 200
+
+    app_client.post("/api/auth/logout")
+
+    # 旧密码登录失败，新密码登录成功
+    assert _login(app_client, "dave", "dave-pass-123").status_code == 401
+    assert _login(app_client, "dave", "new-pass-456").status_code == 200
+
+
 def test_password_hashing_uses_scrypt_with_salt():
     stored1 = security.hash_password("secret-123")
     stored2 = security.hash_password("secret-123")

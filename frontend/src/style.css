@@ -305,6 +305,12 @@ button:disabled {
   font-size: 11px;
 }
 
+.user-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
 .logout-btn {
   flex: 0 0 auto;
   padding: 4px 9px;

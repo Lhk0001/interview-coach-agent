@@ -39,6 +39,9 @@ export const api = {
   login: (payload) =>
     request('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
+  changePassword: (payload) =>
+    request('/api/auth/change-password', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteAccount: () => request('/api/auth/account', { method: 'DELETE' }),
   presets: () => request('/api/presets'),
   llmConfig: () => request('/api/llm/config'),
   setLlmConfig: (payload) =>

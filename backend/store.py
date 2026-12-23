@@ -174,6 +174,16 @@ def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
         }
 
 
+def update_user_password(user_id: str, password_hash: str) -> bool:
+    """更新用户密码哈希；用户不存在返回 False。"""
+    with _scope() as session:
+        row = session.get(UserModel, user_id)
+        if row is None:
+            return False
+        row.password_hash = password_hash
+    return True
+
+
 def create_auth_token(user_id: str, token_hash: str, expires_at: datetime) -> None:
     row = AuthTokenModel(
         token_hash=token_hash,
@@ -201,6 +211,21 @@ def delete_expired_tokens() -> int:
         for row in rows:
             session.delete(row)
         return len(rows)
+
+
+def delete_user_tokens(user_id: str, keep_token_hash: Optional[str] = None) -> int:
+    """删除某用户的登录令牌（可保留指定令牌，用于改密后踢出其他设备），返回删除条数。"""
+    with _scope() as session:
+        rows = session.scalars(
+            select(AuthTokenModel).where(AuthTokenModel.user_id == user_id)
+        ).all()
+        removed = 0
+        for row in rows:
+            if keep_token_hash and row.token_hash == keep_token_hash:
+                continue
+            session.delete(row)
+            removed += 1
+        return removed
 
 
 def get_user_by_token(token_hash: str) -> Optional[Dict[str, Any]]:

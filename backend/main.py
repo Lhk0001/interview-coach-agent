@@ -23,7 +23,7 @@ from .logging_config import (
     set_request_id,
     setup_logging,
 )
-from .schemas import AnswerIn, AuthIn, LlmConfigIn, SessionCreate
+from .schemas import AnswerIn, AuthIn, ChangePasswordIn, LlmConfigIn, SessionCreate
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +245,29 @@ def logout(request: Request, response: Response) -> Dict[str, Any]:
 @app.get("/api/auth/me")
 def me(user: CurrentUser) -> Dict[str, Any]:
     return {"user": user}
+
+
+@app.post("/api/auth/change-password")
+def change_password(
+    payload: ChangePasswordIn, request: Request, user: CurrentUser
+) -> Dict[str, Any]:
+    """修改当前登录用户的密码：验证旧密码后更新哈希，并撤销其他设备的登录令牌。"""
+    record = store.get_user_by_username(user["username"])
+    if not record or not security.verify_password(payload.old_password, record["password_hash"]):
+        logger.warning("修改密码失败", extra={"user_id": user["id"], "error": "旧密码错误"})
+        raise HTTPException(status_code=400, detail="旧密码不正确")
+    try:
+        new_password = security.validate_password(payload.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if security.verify_password(new_password, record["password_hash"]):
+        raise HTTPException(status_code=400, detail="新密码不能与旧密码相同")
+    store.update_user_password(user["id"], security.hash_password(new_password))
+    token = auth.extract_token(request)
+    if token:
+        store.delete_user_tokens(user["id"], keep_token_hash=security.hash_token(token))
+    logger.info("密码修改成功", extra={"user_id": user["id"], "username": user["username"]})
+    return {"ok": True}
 
 
 # ------------------------------ 接口路由 ------------------------------

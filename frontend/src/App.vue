@@ -234,6 +234,35 @@ async function onLogout() {
   health.value = null
 }
 
+async function onChangePassword() {
+  if (busy.value) return
+  const oldPassword = window.prompt('请输入当前密码')
+  if (oldPassword === null) return
+  if (!oldPassword) {
+    showError('请输入当前密码')
+    return
+  }
+  const newPassword = window.prompt('请输入新密码（至少 6 位）')
+  if (newPassword === null) return
+  if (newPassword.length < 6) {
+    showError('新密码至少 6 位')
+    return
+  }
+  const confirmPassword = window.prompt('请再次输入新密码以确认')
+  if (confirmPassword === null) return
+  if (newPassword !== confirmPassword) {
+    showError('两次输入的新密码不一致')
+    return
+  }
+  error.value = ''
+  try {
+    await api.changePassword({ old_password: oldPassword, new_password: newPassword })
+    window.alert('密码修改成功，其他设备已退出登录')
+  } catch (e) {
+    if (e.status !== 401) showError(e.message)
+  }
+}
+
 function onUnauthorized() {
   resetState()
   health.value = null
@@ -319,7 +348,12 @@ onUnmounted(() => {
           <strong>{{ user.username }}</strong>
           <span>已登录 · 数据独立隔离</span>
         </div>
-        <button type="button" class="logout-btn" :disabled="!!busy" @click="onLogout">退出</button>
+        <div class="user-actions">
+          <button type="button" class="logout-btn" :disabled="!!busy" @click="onChangePassword">
+            改密
+          </button>
+          <button type="button" class="logout-btn" :disabled="!!busy" @click="onLogout">退出</button>
+        </div>
       </div>
 
       <div class="mode-row">
