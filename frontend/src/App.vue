@@ -1,0 +1,320 @@
+<script setup>
+import { computed, onMounted, ref } from 'vue'
+import { api } from './api'
+import SessionForm from './components/SessionForm.vue'
+import SessionList from './components/SessionList.vue'
+import ChatPanel from './components/ChatPanel.vue'
+import ReportDrawer from './components/ReportDrawer.vue'
+
+const health = ref(null)
+const presets = ref(null)
+const sessions = ref([])
+const detail = ref(null)
+const draft = ref('')
+const busy = ref('')
+const error = ref('')
+const showReport = ref(false)
+
+let errorTimer = null
+function showError(message) {
+  error.value = message || '操作失败，请稍后重试'
+  clearTimeout(errorTimer)
+  errorTimer = setTimeout(() => {
+    error.value = ''
+  }, 6000)
+}
+
+const currentSession = computed(() => detail.value?.session || null)
+const report = computed(() => detail.value?.report || null)
+const status = computed(() => currentSession.value?.status || '')
+
+const progressPercent = computed(() => {
+  if (!detail.value || !currentSession.value) return 0
+  if (status.value === 'finished') return 100
+  const { current, total } = detail.value.progress
+  return Math.min(100, Math.round((current / Math.max(1, total)) * 100))
+})
+
+const BUSY_TEXT = {
+  create: '面试官正在准备开场…',
+  answer: '面试官正在评估你的回答…',
+  hint: '正在生成答题提示…',
+  skip: '正在切换题目…',
+  finish: '正在生成复盘报告…',
+  loading: '加载中…',
+}
+const busyText = computed(() => BUSY_TEXT[busy.value] || '处理中…')
+
+const modeText = computed(() => {
+  if (!health.value) return '连接后端中…'
+  return health.value.mode === 'mock'
+    ? 'Mock 演示模式 · 无需 API Key'
+    : `已接入模型 · ${health.value.model}`
+})
+
+async function refreshSessions() {
+  try {
+    const data = await api.listSessions()
+    sessions.value = data.sessions
+  } catch (e) {
+    // 列表刷新失败不打断当前面试
+  }
+}
+
+async function openSession(id) {
+  if (busy.value) return
+  busy.value = 'loading'
+  showReport.value = false
+  try {
+    detail.value = await api.getSession(id)
+    draft.value = ''
+  } catch (e) {
+    showError(e.message)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function onCreate(form) {
+  if (busy.value) return
+  busy.value = 'create'
+  error.value = ''
+  try {
+    detail.value = await api.createSession(form)
+    draft.value = ''
+    showReport.value = false
+    refreshSessions()
+  } catch (e) {
+    showError(e.message)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function onAnswer(text) {
+  if (busy.value || !currentSession.value) return
+  busy.value = 'answer'
+  error.value = ''
+  try {
+    const res = await api.answer(currentSession.value.id, text)
+    detail.value = res.detail
+    draft.value = ''
+    refreshSessions()
+    if (res.action === 'finished') showReport.value = true
+  } catch (e) {
+    showError(e.message)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function onHint() {
+  if (busy.value || !currentSession.value) return
+  busy.value = 'hint'
+  error.value = ''
+  try {
+    detail.value = (await api.hint(currentSession.value.id)).detail
+  } catch (e) {
+    showError(e.message)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function onSkip() {
+  if (busy.value || !currentSession.value) return
+  if (!window.confirm('确定跳过当前题目吗？')) return
+  busy.value = 'skip'
+  error.value = ''
+  try {
+    const res = await api.skip(currentSession.value.id)
+    detail.value = res.detail
+    refreshSessions()
+    if (res.action === 'finished') showReport.value = true
+  } catch (e) {
+    showError(e.message)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function onFinish() {
+  if (busy.value || !currentSession.value) return
+  if (!window.confirm('确定提前结束面试并生成复盘报告吗？')) return
+  busy.value = 'finish'
+  error.value = ''
+  try {
+    detail.value = (await api.finish(currentSession.value.id)).detail
+    refreshSessions()
+    showReport.value = true
+  } catch (e) {
+    showError(e.message)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function onDelete(id) {
+  if (busy.value) return
+  if (!window.confirm('确定删除这条面试记录吗？删除后不可恢复。')) return
+  try {
+    await api.deleteSession(id)
+    if (currentSession.value?.id === id) {
+      detail.value = null
+      showReport.value = false
+    }
+    refreshSessions()
+  } catch (e) {
+    showError(e.message)
+  }
+}
+
+function onRestart() {
+  showReport.value = false
+  detail.value = null
+  draft.value = ''
+  error.value = ''
+}
+
+onMounted(async () => {
+  try {
+    const [healthData, presetsData] = await Promise.all([api.health(), api.presets()])
+    health.value = healthData
+    presets.value = presetsData
+  } catch (e) {
+    showError('无法连接后端服务，请确认后端已启动（默认 http://127.0.0.1:8100）')
+  }
+  refreshSessions()
+})
+</script>
+
+<template>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">面</div>
+        <div>
+          <h1>面试陪练 Agent</h1>
+          <p>AI 模拟面试官 · 逐题评估 · 复盘报告</p>
+        </div>
+      </div>
+
+      <div class="mode-badge" :class="health?.mode || 'pending'">
+        <span class="mode-dot"></span>{{ modeText }}
+      </div>
+
+      <SessionForm v-if="presets" :presets="presets" :busy="busy === 'create'" @create="onCreate" />
+      <div v-else class="card form muted">正在加载配置…</div>
+
+      <SessionList
+        :sessions="sessions"
+        :active-id="currentSession?.id || ''"
+        @open="openSession"
+        @delete="onDelete"
+      />
+    </aside>
+
+    <main class="main">
+      <div v-if="error" class="error-banner" role="alert">
+        <span>{{ error }}</span>
+        <button type="button" class="icon-btn" aria-label="关闭提示" @click="error = ''">×</button>
+      </div>
+
+      <template v-if="detail && currentSession">
+        <header class="chat-header">
+          <div class="chat-title">
+            <h2>{{ currentSession.title }}</h2>
+            <div class="tags">
+              <span>{{ currentSession.level }}</span>
+              <span>{{ currentSession.difficulty }}</span>
+              <span>{{ currentSession.max_questions }} 题</span>
+              <span class="status-tag" :class="currentSession.status">
+                {{ currentSession.status === 'finished' ? '已完成' : '面试中' }}
+              </span>
+            </div>
+          </div>
+          <div class="header-actions">
+            <template v-if="status === 'ongoing'">
+              <button type="button" class="btn btn-ghost" :disabled="!!busy" @click="onHint">
+                提示
+              </button>
+              <button type="button" class="btn btn-ghost" :disabled="!!busy" @click="onSkip">
+                跳过
+              </button>
+              <button type="button" class="btn btn-ghost danger" :disabled="!!busy" @click="onFinish">
+                结束面试
+              </button>
+            </template>
+            <button
+              v-else-if="report"
+              type="button"
+              class="btn btn-primary"
+              :disabled="!!busy"
+              @click="showReport = true"
+            >
+              查看复盘报告
+            </button>
+          </div>
+        </header>
+
+        <div v-if="status === 'ongoing'" class="progress-bar">
+          <div class="progress-info">
+            <span>第 {{ detail.progress.current }} / {{ detail.progress.total }} 题</span>
+            <span v-if="detail.progress.followup_count" class="followup-tip">
+              第 {{ detail.progress.followup_count }} 次追问
+            </span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" :style="{ width: `${progressPercent}%` }"></div>
+          </div>
+        </div>
+
+        <ChatPanel
+          v-model:draft="draft"
+          :detail="detail"
+          :busy="busy"
+          :busy-text="busyText"
+          @answer="onAnswer"
+          @open-report="showReport = true"
+        />
+      </template>
+
+      <section v-else class="welcome">
+        <div class="welcome-card">
+          <span class="welcome-kicker">INTERVIEW COACH</span>
+          <h2>开始一场沉浸式模拟面试</h2>
+          <p class="welcome-desc">
+            在左侧选择岗位、级别和面试类型，AI 面试官会像真实面试一样逐题提问、根据你的回答追问，
+            并在每题结束后给出评分与参考要点，最后生成一份可复盘的面试报告。
+          </p>
+          <div class="welcome-steps">
+            <div class="welcome-step">
+              <span class="step-no">01</span>
+              <strong>配置面试</strong>
+              <p>选择岗位与难度，可补充简历和 JD 让题目更有针对性</p>
+            </div>
+            <div class="welcome-step">
+              <span class="step-no">02</span>
+              <strong>逐题作答</strong>
+              <p>作答后即时获得五维度评分、亮点不足与参考回答要点</p>
+            </div>
+            <div class="welcome-step">
+              <span class="step-no">03</span>
+              <strong>复盘提升</strong>
+              <p>面试结束后查看综合报告、改进建议与逐题回顾</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <ReportDrawer
+      v-if="showReport && report && currentSession"
+      :report="report"
+      :session="currentSession"
+      :evaluations="detail.evaluations"
+      @close="showReport = false"
+      @restart="onRestart"
+    />
+  </div>
+</template>
