@@ -25,8 +25,9 @@ def test_session_crud():
     updated = store.update_session(session["id"], user_id, status="ongoing", current_index=1)
     assert updated["status"] == "ongoing" and updated["current_index"] == 1
 
-    sessions = store.list_sessions(user_id)
+    sessions, total = store.list_sessions(user_id)
     assert [item["id"] for item in sessions] == [session["id"]]
+    assert total == 1
 
     assert store.delete_session(session["id"], user_id) is True
     assert store.get_session(session["id"], user_id) is None
@@ -43,10 +44,30 @@ def test_sessions_are_isolated_by_user():
     assert store.get_session(sid, alice) is not None
     assert store.get_session(sid, bob) is None
     assert store.get_session_detail(sid, bob) is None
-    assert store.list_sessions(bob) == []
+    bob_sessions, bob_total = store.list_sessions(bob)
+    assert bob_sessions == [] and bob_total == 0
     assert store.update_session(sid, bob, status="finished") is None
     assert store.delete_session(sid, bob) is False
     assert store.get_session(sid, alice)["status"] == "created"
+
+
+def test_list_sessions_pagination_and_search():
+    store.init_db()
+    user_id = _create_user()
+    for i in range(5):
+        payload = dict(SESSION_PAYLOAD)
+        payload["job_role"] = f"测试岗位{i}"
+        store.create_session(payload, user_id)
+
+    page1, total = store.list_sessions(user_id, limit=2, offset=0)
+    assert len(page1) == 2 and total == 5
+
+    last_page, _ = store.list_sessions(user_id, limit=2, offset=4)
+    assert len(last_page) == 1
+
+    matched, matched_total = store.list_sessions(user_id, q="测试岗位2")
+    assert matched_total == 1
+    assert matched[0]["job_role"] == "测试岗位2"
 
 
 def test_evaluation_upsert_by_question():

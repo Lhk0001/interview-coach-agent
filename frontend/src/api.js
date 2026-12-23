@@ -47,7 +47,14 @@ export const api = {
   setLlmConfig: (payload) =>
     request('/api/llm/config', { method: 'POST', body: JSON.stringify(payload) }),
   clearLlmConfig: () => request('/api/llm/config', { method: 'DELETE' }),
-  listSessions: () => request('/api/sessions'),
+  listSessions: (params = {}) => {
+    const qs = new URLSearchParams()
+    if (params.limit) qs.set('limit', params.limit)
+    if (params.offset) qs.set('offset', params.offset)
+    if (params.q) qs.set('q', params.q)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request(`/api/sessions${suffix}`)
+  },
   getSession: (id) => request(`/api/sessions/${id}`),
   createSession: (payload) =>
     request('/api/sessions', { method: 'POST', body: JSON.stringify(payload) }),

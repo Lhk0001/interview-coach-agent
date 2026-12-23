@@ -13,6 +13,10 @@ const user = ref(null)
 const health = ref(null)
 const presets = ref(null)
 const sessions = ref([])
+const sessionQuery = ref('')
+const sessionPage = ref(1)
+const sessionTotal = ref(0)
+const SESSION_PAGE_SIZE = 20
 const detail = ref(null)
 const draft = ref('')
 const busy = ref('')
@@ -63,11 +67,27 @@ const modeText = computed(() => {
 
 async function refreshSessions() {
   try {
-    const data = await api.listSessions()
+    const data = await api.listSessions({
+      limit: SESSION_PAGE_SIZE,
+      offset: (sessionPage.value - 1) * SESSION_PAGE_SIZE,
+      q: sessionQuery.value,
+    })
     sessions.value = data.sessions
+    sessionTotal.value = data.total
   } catch (e) {
     // 列表刷新失败不打断当前面试
   }
+}
+
+function onSessionSearch(query) {
+  sessionQuery.value = query
+  sessionPage.value = 1
+  refreshSessions()
+}
+
+function onSessionPage(page) {
+  sessionPage.value = page
+  refreshSessions()
 }
 
 async function openSession(id) {
@@ -210,6 +230,9 @@ function resetState() {
   user.value = null
   presets.value = null
   sessions.value = []
+  sessionQuery.value = ''
+  sessionPage.value = 1
+  sessionTotal.value = 0
   detail.value = null
   draft.value = ''
   showReport.value = false
@@ -420,9 +443,14 @@ onUnmounted(() => {
       <SessionList
         :sessions="sessions"
         :active-id="currentSession?.id || ''"
+        :total="sessionTotal"
+        :page="sessionPage"
+        :page-size="SESSION_PAGE_SIZE"
         @open="openSession"
         @delete="onDelete"
         @rename="onRename"
+        @search="onSessionSearch"
+        @page="onSessionPage"
       />
     </aside>
 

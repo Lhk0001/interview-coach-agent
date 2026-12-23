@@ -8,7 +8,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Callable, Dict, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -395,8 +395,14 @@ def create_session(payload: SessionCreate, user: CurrentUser) -> Dict[str, Any]:
 
 
 @app.get("/api/sessions")
-def list_sessions(user: CurrentUser) -> Dict[str, Any]:
-    return {"sessions": store.list_sessions(user["id"])}
+def list_sessions(
+    user: CurrentUser,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    q: str = Query(default="", max_length=64),
+) -> Dict[str, Any]:
+    items, total = store.list_sessions(user["id"], limit=limit, offset=offset, q=q)
+    return {"sessions": items, "total": total, "limit": limit, "offset": offset}
 
 
 @app.get("/api/sessions/{session_id}")

@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from uuid import uuid4
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.orm import Session
 
@@ -299,15 +299,33 @@ def get_session(session_id: str, user_id: str) -> Optional[Dict[str, Any]]:
         return _session_dict(row)
 
 
-def list_sessions(user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+def list_sessions(
+    user_id: str, limit: int = 20, offset: int = 0, q: str = ""
+) -> Tuple[List[Dict[str, Any]], int]:
+    """分页 + 关键词搜索（标题 / 岗位 / 面试类型模糊匹配），返回 (列表, 总数)。"""
+    conditions = [SessionModel.user_id == user_id]
+    keyword = (q or "").strip()
+    if keyword:
+        like = f"%{keyword}%"
+        conditions.append(
+            or_(
+                SessionModel.title.like(like),
+                SessionModel.job_role.like(like),
+                SessionModel.interview_type.like(like),
+            )
+        )
     with _scope() as session:
+        total = session.scalars(
+            select(func.count()).select_from(SessionModel).where(*conditions)
+        ).one()
         rows = session.scalars(
             select(SessionModel)
-            .where(SessionModel.user_id == user_id)
-            .order_by(SessionModel.updated_at.desc())
+            .where(*conditions)
+            .order_by(SessionModel.updated_at.desc(), SessionModel.id.desc())
             .limit(limit)
+            .offset(offset)
         ).all()
-        return [_session_dict(row) for row in rows]
+        return [_session_dict(row) for row in rows], int(total)
 
 
 def update_session(session_id: str, user_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
