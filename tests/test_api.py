@@ -18,7 +18,7 @@ def test_health_and_presets(client):
     health = client.get("/api/health").json()
     assert health["status"] == "ok"
     assert health["mode"] == "mock"
-    assert health["version"] == "0.6.0"
+    assert health["version"] == "0.7.0"
 
     presets = client.get("/api/presets").json()
     assert presets["roles"]

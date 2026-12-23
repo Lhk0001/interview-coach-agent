@@ -2,6 +2,27 @@
 
 本项目遵循语义化版本（SemVer）与 Keep a Changelog 格式。
 
+## [0.7.0] - 2026-12-23
+
+### Added
+
+- **账号安全增强**：
+  - 修改密码：`POST /api/auth/change-password`，验证旧密码后更新 scrypt 哈希，并撤销其他设备登录令牌（保留当前令牌）
+  - 账号注销：`DELETE /api/auth/account`，显式级联清理会话 / 消息 / 评估 / 报告 / 登录令牌与本地 Key 配置
+- **会话管理增强**：
+  - 会话重命名：`PATCH /api/sessions/{id}`（仅本人会话可改）
+  - 会话历史分页 + 关键词搜索：`GET /api/sessions` 支持 `limit` / `offset` / `q`（标题 / 岗位 / 面试类型模糊匹配），返回 `total`
+- **报告导出**：`GET /api/sessions/{id}/report/export` 下载 Markdown 格式复盘报告（附件）
+- **流式回答（SSE 打字机）**：`POST /api/sessions/{id}/answer/stream` 以 `text/event-stream` 依次返回 `evaluation` → 若干 `delta`（打字机分片）→ `done`，前端 fetch 流式读取并逐字渲染面试官回复
+- 前端：用户栏新增「改密 / 注销」入口；历史列表新增搜索框与分页控件；报告抽屉新增「导出 Markdown」；ChatPanel 支持流式打字机气泡
+- 测试：新增改密 / 注销 / 重命名 / 分页搜索 / 报告导出 / 流式回答用例
+
+### Changed
+
+- 版本号提升至 `0.7.0`
+- `store.list_sessions` 增加 `limit` / `offset` / `q` 参数并返回 `(列表, 总数)`
+- 前端「发送回答」改为走流式接口 `/answer/stream`（非流式 `/answer` 仍保留用于兼容与测试）
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

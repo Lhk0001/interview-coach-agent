@@ -40,15 +40,20 @@
 | POST | `/api/auth/login` | 登录（写入 HttpOnly Cookie） | 否 |
 | POST | `/api/auth/logout` | 登出（撤销当前令牌并清除 Cookie） | 否 |
 | GET | `/api/auth/me` | 当前登录用户信息 | 是 |
+| POST | `/api/auth/change-password` | 修改当前用户密码（验证旧密码，踢出其他设备） | 是 |
+| DELETE | `/api/auth/account` | 注销账号（级联删除本人全部数据与 Key 配置） | 是 |
 | GET | `/api/presets` | 面试配置预设与评估维度 | 是 |
 | GET | `/api/llm/config` | 查看当前用户的模型配置（Key 脱敏） | 是 |
 | POST | `/api/llm/config` | 保存当前用户的自定义 API Key / Base URL / 模型（立即生效） | 是 |
 | DELETE | `/api/llm/config` | 清除当前用户的自定义配置，恢复默认配置 | 是 |
 | POST | `/api/sessions` | 创建面试并生成开场白与第一题 | 是 |
-| GET | `/api/sessions` | 当前用户的历史会话列表（按更新时间倒序） | 是 |
+| GET | `/api/sessions` | 当前用户的历史会话列表（支持分页 `limit` / `offset` 与关键词 `q`） | 是 |
 | GET | `/api/sessions/{id}` | 会话详情（仅本人会话） | 是 |
+| PATCH | `/api/sessions/{id}` | 重命名会话标题（仅本人会话） | 是 |
 | DELETE | `/api/sessions/{id}` | 删除会话（级联删除消息/评估/报告，仅本人会话） | 是 |
 | POST | `/api/sessions/{id}/answer` | 提交回答，返回评估与下一步动作（仅本人会话） | 是 |
+| POST | `/api/sessions/{id}/answer/stream` | 流式回答（SSE 打字机，返回评估 + 文本分片 + 详情） | 是 |
+| GET | `/api/sessions/{id}/report/export` | 导出复盘报告为 Markdown 附件（仅本人会话） | 是 |
 | POST | `/api/sessions/{id}/hint` | 获取当前题答题提示（仅本人会话） | 是 |
 | POST | `/api/sessions/{id}/skip` | 跳过当前题（仅本人会话） | 是 |
 | POST | `/api/sessions/{id}/finish` | 提前结束并生成复盘报告（仅本人会话） | 是 |
@@ -63,7 +68,7 @@
   "mode": "mock",
   "model": "mock-interviewer",
   "source": "mock",
-  "version": "0.6.0"
+  "version": "0.7.0"
 }
 ```
 
@@ -80,7 +85,7 @@
 | `X-LLM-Model` | 否 | 模型名称；缺失时使用环境变量 / 默认模型 |
 
 - 优先级：请求头（`request`）> 当前登录用户自定义（`runtime`）> 环境变量 / `.env`（`env`）> Mock（`mock`）。
-- 携带请求头的响应示例（`GET /api/health`）：`{"status":"ok","mode":"api","model":"my-model","source":"request","version":"0.6.0"}`。
+- 携带请求头的响应示例（`GET /api/health`）：`{"status":"ok","mode":"api","model":"my-model","source":"request","version":"0.7.0"}`。
 - `GET /api/llm/config` 带请求头时返回该请求的生效配置（Key 仍只返回脱敏值，`persisted=false`）。
 
 ### 登录用户自定义模型配置（推荐）
@@ -161,6 +166,20 @@
 
 返回当前登录用户 `{"user": {...}}`；未登录返回 `401`。
 
+#### POST `/api/auth/change-password`
+
+请求体：
+
+```json
+{ "old_password": "旧密码", "new_password": "新密码" }
+```
+
+校验旧密码正确后更新 `scrypt` 哈希，并撤销该用户其他设备的登录令牌（当前令牌保留）。失败返回 `400`（旧密码错误 / 新密码过短 / 新旧相同），成功返回 `{"ok": true}`。
+
+#### DELETE `/api/auth/account`
+
+注销当前账号：级联删除本人的会话 / 消息 / 评估 / 报告 / 登录令牌，并清除本地 Key 配置文件与登录 Cookie，返回 `{"ok": true}`。操作不可恢复。
+
 ### GET /api/presets
 
 ```json
@@ -174,6 +193,32 @@
   "max_questions": { "min": 3, "max": 10, "default": 5 }
 }
 ```
+
+### GET /api/sessions（分页与搜索）
+
+查询参数（均可省略）：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `limit` | 20 | 每页条数（1~100） |
+| `offset` | 0 | 偏移量（从 0 开始） |
+| `q` | 空 | 关键词，对标题 / 岗位 / 面试类型做模糊匹配 |
+
+响应：
+
+```json
+{ "sessions": [ { "…": "会话字段" } ], "total": 25, "limit": 20, "offset": 0 }
+```
+
+列表按 `updated_at` 倒序，`total` 为符合条件（不含分页）的总条数。
+
+### PATCH /api/sessions/{id}
+
+请求体 `{"title": "新标题"}`，仅本人会话可改；标题去空格后为空返回 `400`，会话不存在返回 `404`。成功返回 `{"session": {…}}`（重命名会刷新 `updated_at`）。
+
+### GET /api/sessions/{id}/report/export
+
+下载该会话的复盘报告为 Markdown 附件（`Content-Disposition: attachment`）。会话不存在或尚未生成报告时返回 `404`。
 
 ### POST /api/sessions
 
@@ -274,6 +319,19 @@
 | `followup` | 已追加追问，题号不变，`followup_count + 1` |
 | `next` | 已生成下一题，题号 + 1，追问次数清零 |
 | `finished` | 已达题量上限，已生成报告，`detail.report` 可用 |
+
+### POST /api/sessions/{id}/answer/stream（流式）
+
+请求体同 `/answer`，响应为 `text/event-stream`（SSE），依次返回以下事件（每个事件为 `event: <type>\ndata: <JSON>\n\n`）：
+
+| 事件 | 说明 |
+|---|---|
+| `evaluation` | 评估结果（结构同 `/answer` 的 `evaluation`） |
+| `delta` | 面试官回复的文本分片（`{"type":"delta","text":"…"}`，多次累积为完整回复） |
+| `done` | 完成（`{"type":"done","action":"…","detail":{…}}`，`action` 语义同 `/answer`） |
+| `error` | 业务错误（`{"type":"error","detail":"…"}`，SSE 下 HTTP 状态仍为 200） |
+
+前端通过 `fetch` 读取 `ReadableStream` 逐事件解析，实现打字机效果。非流式 `/answer` 仍保留，返回结构不变。
 
 ### POST /api/sessions/{id}/hint
 

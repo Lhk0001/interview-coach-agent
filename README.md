@@ -9,12 +9,13 @@
 
 ## 功能特性（简单版）
 
-- **多用户账号与登录隔离**：注册 / 登录 / 退出（scrypt 加盐密码哈希 + HttpOnly Cookie 会话，支持 Bearer 令牌）；每个账号的面试记录、评估、报告与自定义 API Key 完全隔离，互不可见、互不可改
+- **多用户账号与登录隔离**：注册 / 登录 / 退出 / 修改密码 / 注销账号（scrypt 加盐密码哈希 + HttpOnly Cookie 会话，支持 Bearer 令牌；注销时级联清理全部数据）；每个账号的面试记录、评估、报告与自定义 API Key 完全隔离，互不可见、互不可改
 - **面试配置**：8 个岗位预设 + 自定义岗位、级别、面试类型（技术面 / 行为面 / 综合面 / 压力面）、难度、题目数量（3~10），可选填简历与 JD
 - **追问式面试**：每题最多 2 次针对性追问，回答充分则进入下一题
+- **流式输出**：面试官回复以 SSE 流式逐字输出（打字机效果），评估与追问实时呈现
 - **逐题评估**：0~100 分 + 五维度评分 + 亮点 / 不足 / 参考回答要点
-- **复盘报告**：综合得分、维度均分、核心优势、主要短板、改进建议、逐题回顾
-- **辅助能力**：答题提示、跳过本题、提前结束、历史会话查看与删除
+- **复盘报告**：综合得分、维度均分、核心优势、主要短板、改进建议、逐题回顾，支持一键导出 Markdown
+- **辅助能力**：答题提示、跳过本题、提前结束、历史会话查看 / 重命名 / 分页搜索与删除
 - **双模式**：配置 Key 走真实模型；无 Key 自动 Mock，不消耗额度
 - **多用户自定义 API Key**：登录后在页面点击「我的 Key」填写 Key、Base URL 与模型（内置 DeepSeek / 通义千问 / OpenAI / 本地 Ollama 预设），配置按账号隔离保存到 `data/users/<用户ID>.json`（权限 0600，重启后仍生效），保存后立即生效；也支持 API 客户端通过请求头临时指定 Key，或使用 `.env` 作为服务器默认配置
 - **容错**：JSON 解析兜底、分数裁剪、追问次数二次校验、评估失败回滚消息、报告生成失败本地兜底
@@ -157,6 +158,7 @@ docker compose up -d --build
 ## 账号与登录隔离
 
 - **注册 / 登录**：页面首次访问进入登录页，可切换「登录 / 注册」；后端接口 `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me`。
+- **修改密码 / 注销**：登录后在侧栏用户区可「改密」（`POST /api/auth/change-password`，验证旧密码后更新哈希并踢出其他设备）或「注销」（`DELETE /api/auth/account`，级联删除本人会话 / 消息 / 评估 / 报告 / 令牌与本地 Key 配置，不可恢复）。
 - **凭证安全**：密码使用 `scrypt` 加盐哈希（`backend/security.py`），数据库不存明文；登录令牌随机生成，服务端只存 `SHA-256` 哈希（`auth_tokens` 表），有效期 7 天，登出即撤销。
 - **会话保持**：浏览器使用 `HttpOnly` + `SameSite=Lax` Cookie（`ic_session`），生产 HTTPS 部署可设置 `COOKIE_SECURE=true`；API 客户端也可用 `Authorization: Bearer <token>`（令牌可从登录响应的 `Set-Cookie` 获取）。
 - **数据隔离**：`sessions` 增加 `user_id`；列表、详情、回答、提示、跳过、结束、删除全部按 `user_id` 过滤，访问他人会话统一返回 404；每个用户的 Key 配置文件也按用户 ID 独立存放。
@@ -281,10 +283,9 @@ $env:LOG_FORMAT="json"; $env:LOG_LEVEL="DEBUG"; uv run uvicorn backend.main:app 
 
 ## 后续规划（P1）
 
-- 流式输出（SSE 打字机效果）
 - 简历 / JD 文件上传解析（PDF、Word）
 - 语音作答与朗读（Web Speech API）
-- 报告导出 Markdown / PDF
+- 报告导出 PDF
 - 多面试官人设、题库与 RAG 检索
 
 ## 许可证

@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 APP_NAME = "面试陪练 Agent"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT_DIR / ".env"
