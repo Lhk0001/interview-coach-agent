@@ -1,18 +1,19 @@
 """FastAPI 服务入口：接口路由、静态资源托管、访问日志与启动。"""
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Dict, Optional
+from typing import Annotated, Any, Callable, Dict, Optional
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db, prompts, store
+from . import auth, config, db, prompts, security, store
 from .agent import AgentError, InterviewAgent
 from .llm import build_llm
 from .logging_config import (
@@ -22,16 +23,21 @@ from .logging_config import (
     set_request_id,
     setup_logging,
 )
-from .schemas import AnswerIn, SessionCreate
+from .schemas import AnswerIn, AuthIn, LlmConfigIn, SessionCreate
 
 logger = logging.getLogger(__name__)
 
 _SESSION_ID_PATTERN = re.compile(r"^/api/sessions/([^/]+)")
+_BASE_URL_PATTERN = re.compile(r"^https?://[^\s/]+")
+
+CurrentUser = Annotated[Dict[str, Any], Depends(auth.get_current_user)]
+OptionalUser = Annotated[Optional[Dict[str, Any]], Depends(auth.get_optional_user)]
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     setup_logging()
+    llm_public = config.llm_public_settings()
     logger.info(
         "应用启动",
         extra={
@@ -39,6 +45,10 @@ async def lifespan(_: FastAPI):
             "version": config.APP_VERSION,
             "log_level": config.log_level(),
             "log_format": config.log_format(),
+            "llm_mode": llm_public["mode"],
+            "model": llm_public["model"],
+            "source": llm_public["source"],
+            "api_key_masked": llm_public["api_key_masked"],
         },
     )
     try:
@@ -85,9 +95,14 @@ def _log_access(request: Request, status_code: int, start: float) -> None:
 
 @app.middleware("http")
 async def access_log_middleware(request: Request, call_next: Any) -> Response:
-    """绑定请求 ID、统计耗时、记录访问日志，并兜底未捕获异常。"""
+    """绑定请求 ID 与请求级模型配置、统计耗时、记录访问日志，并兜底未捕获异常。"""
     request_id = normalize_request_id(request.headers.get(REQUEST_ID_HEADER))
     token = set_request_id(request_id)
+    llm_token = config.set_request_llm_override(
+        api_key=request.headers.get(config.LLM_API_KEY_HEADER, ""),
+        base_url=request.headers.get(config.LLM_BASE_URL_HEADER, ""),
+        model=request.headers.get(config.LLM_MODEL_HEADER, ""),
+    )
     start = time.perf_counter()
     try:
         try:
@@ -105,6 +120,7 @@ async def access_log_middleware(request: Request, call_next: Any) -> Response:
         _log_access(request, response.status_code, start)
         return response
     finally:
+        config.reset_request_llm_override(llm_token)
         reset_request_id(token)
 
 
@@ -112,21 +128,45 @@ _agent: Optional[InterviewAgent] = None
 
 
 def get_agent() -> InterviewAgent:
-    """惰性初始化 Agent 单例（读取 .env、初始化数据库）。"""
+    """惰性初始化全局 Agent 模板（始终使用环境变量 / .env 默认配置）。"""
     global _agent
     if _agent is None:
         store.init_db()
-        llm = build_llm()
+        token = config.set_request_llm_override()
+        try:
+            llm = build_llm()
+            info = config.llm_public_settings()
+        finally:
+            config.reset_request_llm_override(token)
         _agent = InterviewAgent(llm)
         logger.info(
             "Agent 初始化完成",
             extra={
                 "llm_mode": "mock" if llm.mock else "api",
                 "model": llm.model,
+                "source": info["source"],
+                "api_key_masked": info["api_key_masked"],
                 "database": db.safe_database_url(),
             },
         )
     return _agent
+
+
+def get_request_agent(user_id: Optional[str] = None) -> InterviewAgent:
+    """返回绑定当前请求模型配置的 Agent。
+
+    请求头 Key 或当前登录用户的自定义 Key 生效时，基于全局模板浅拷贝并替换为该请求专属
+    LLM 客户端；否则复用全局模板。不同用户 / 请求之间互不影响。
+    """
+    agent = get_agent()
+    use_custom = config.has_request_llm_override() or (
+        bool(user_id) and config.has_runtime_llm_config(user_id)
+    )
+    if not use_custom:
+        return agent
+    scoped = copy.copy(agent)
+    scoped.llm = build_llm(user_id)
+    return scoped
 
 
 def _run(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -139,6 +179,8 @@ def _run(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
             "status": exc.status_code,
             "error": str(exc),
         }
+        if kwargs.get("user_id"):
+            fields["user_id"] = kwargs["user_id"]
         if args and isinstance(args[0], str):
             fields["session_id"] = args[0]
         if exc.status_code >= 500:
@@ -148,22 +190,145 @@ def _run(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
+# ------------------------------ 认证路由 ------------------------------
+
+
+def _login_response(response: Response, user: Dict[str, Any]) -> None:
+    token, _ = auth.issue_token(user["id"])
+    auth.set_auth_cookie(response, token)
+
+
+@app.post("/api/auth/register", status_code=201)
+def register(payload: AuthIn, response: Response) -> Dict[str, Any]:
+    """注册新用户并自动登录（写入 HttpOnly Cookie）。"""
+    try:
+        username = security.validate_username(payload.username)
+        password = security.validate_password(payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        user = store.create_user(username, security.hash_password(password))
+    except ValueError as exc:
+        logger.warning("注册失败", extra={"username": username, "error": str(exc)})
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    store.delete_expired_tokens()
+    _login_response(response, user)
+    logger.info("用户注册并登录", extra={"user_id": user["id"], "username": user["username"]})
+    return {"user": user}
+
+
+@app.post("/api/auth/login")
+def login(payload: AuthIn, response: Response) -> Dict[str, Any]:
+    username = (payload.username or "").strip()
+    record = store.get_user_by_username(username)
+    if not record or not security.verify_password(payload.password, record["password_hash"]):
+        logger.warning("登录失败", extra={"username": username})
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    user = store.get_user(record["id"])
+    if not user:  # pragma: no cover - 查询后立即被删除的极端情况
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    store.delete_expired_tokens()
+    _login_response(response, user)
+    logger.info("用户登录成功", extra={"user_id": user["id"], "username": user["username"]})
+    return {"user": user}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response) -> Dict[str, Any]:
+    token = auth.extract_token(request)
+    if token:
+        store.delete_auth_token(security.hash_token(token))
+    auth.clear_auth_cookie(response)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(user: CurrentUser) -> Dict[str, Any]:
+    return {"user": user}
+
+
 # ------------------------------ 接口路由 ------------------------------
 
 
 @app.get("/api/health")
-def health() -> Dict[str, Any]:
-    agent = get_agent()
+def health(user: OptionalUser) -> Dict[str, Any]:
+    user_id = user["id"] if user else None
+    settings = config.llm_public_settings(user_id)
     return {
         "status": "ok",
-        "mode": "mock" if agent.llm.mock else "api",
-        "model": agent.llm.model,
+        "mode": settings["mode"],
+        "model": settings["model"],
+        "source": settings["source"],
         "version": config.APP_VERSION,
     }
 
 
+@app.get("/api/llm/config")
+def get_llm_config(user: CurrentUser) -> Dict[str, Any]:
+    """查看当前登录用户的模型配置（Key 脱敏，不返回明文）。"""
+    return config.llm_public_settings(user["id"])
+
+
+@app.post("/api/llm/config")
+def set_llm_config(payload: LlmConfigIn, user: CurrentUser) -> Dict[str, Any]:
+    """为当前登录用户保存自定义 API Key / Base URL / 模型（按用户隔离持久化）。"""
+    user_id = user["id"]
+    api_key = payload.api_key.strip()
+    if not api_key and not config.has_runtime_llm_config(user_id):
+        logger.warning("设置自定义模型配置失败", extra={"user_id": user_id, "error": "未提供 API Key"})
+        raise HTTPException(status_code=400, detail="请填写 API Key")
+    if api_key and (config.is_placeholder_key(api_key) or len(api_key) < 8):
+        logger.warning("设置自定义模型配置失败", extra={"user_id": user_id, "error": "API Key 无效"})
+        raise HTTPException(status_code=400, detail="API Key 无效，请填写真实可用的 Key")
+    base_url = payload.base_url.strip()
+    if base_url and not _BASE_URL_PATTERN.match(base_url):
+        logger.warning(
+            "设置自定义模型配置失败", extra={"user_id": user_id, "error": "Base URL 非法"}
+        )
+        raise HTTPException(status_code=400, detail="Base URL 需以 http:// 或 https:// 开头")
+    try:
+        config.set_runtime_llm_config(
+            user_id, api_key=api_key, base_url=base_url, model=payload.model.strip()
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    settings = config.llm_public_settings(user_id)
+    logger.info(
+        "已应用自定义模型配置",
+        extra={
+            "user_id": user_id,
+            "llm_mode": settings["mode"],
+            "model": settings["model"],
+            "base_url": settings["base_url"],
+            "source": settings["source"],
+            "api_key_masked": settings["api_key_masked"],
+            "persisted": settings["persisted"],
+        },
+    )
+    return settings
+
+
+@app.delete("/api/llm/config")
+def clear_llm_config(user: CurrentUser) -> Dict[str, Any]:
+    """清除当前登录用户的自定义配置，恢复环境变量 / .env 默认配置。"""
+    user_id = user["id"]
+    config.clear_runtime_llm_config(user_id)
+    settings = config.llm_public_settings(user_id)
+    logger.info(
+        "已清除自定义模型配置，恢复默认配置",
+        extra={
+            "user_id": user_id,
+            "llm_mode": settings["mode"],
+            "model": settings["model"],
+            "source": settings["source"],
+            "persisted": settings["persisted"],
+        },
+    )
+    return settings
+
+
 @app.get("/api/presets")
-def presets() -> Dict[str, Any]:
+def presets(_: CurrentUser) -> Dict[str, Any]:
     return {
         "roles": prompts.PRESETS,
         "levels": prompts.LEVELS,
@@ -176,54 +341,64 @@ def presets() -> Dict[str, Any]:
 
 
 @app.post("/api/sessions", status_code=201)
-def create_session(payload: SessionCreate) -> Dict[str, Any]:
+def create_session(payload: SessionCreate, user: CurrentUser) -> Dict[str, Any]:
     role = payload.job_role.strip()
     if not role:
         logger.warning("创建会话参数非法", extra={"error": "岗位名称不能为空"})
         raise HTTPException(status_code=400, detail="岗位名称不能为空")
     data = payload.model_dump()
     data["job_role"] = role
-    return _run(get_agent().create_session, data)
+    user_id = user["id"]
+    return _run(get_request_agent(user_id).create_session, data, user_id=user_id)
 
 
 @app.get("/api/sessions")
-def list_sessions() -> Dict[str, Any]:
-    return {"sessions": store.list_sessions()}
+def list_sessions(user: CurrentUser) -> Dict[str, Any]:
+    return {"sessions": store.list_sessions(user["id"])}
 
 
 @app.get("/api/sessions/{session_id}")
-def session_detail(session_id: str) -> Dict[str, Any]:
-    detail = store.get_session_detail(session_id)
+def session_detail(session_id: str, user: CurrentUser) -> Dict[str, Any]:
+    detail = store.get_session_detail(session_id, user["id"])
     if not detail:
         raise HTTPException(status_code=404, detail="会话不存在或已被删除")
     return detail
 
 
 @app.delete("/api/sessions/{session_id}")
-def delete_session(session_id: str) -> Dict[str, Any]:
-    if not store.delete_session(session_id):
+def delete_session(session_id: str, user: CurrentUser) -> Dict[str, Any]:
+    if not store.delete_session(session_id, user["id"]):
         raise HTTPException(status_code=404, detail="会话不存在或已被删除")
     return {"ok": True}
 
 
 @app.post("/api/sessions/{session_id}/answer")
-def answer(session_id: str, payload: AnswerIn) -> Dict[str, Any]:
-    return _run(get_agent().answer, session_id, payload.content)
+def answer(session_id: str, payload: AnswerIn, user: CurrentUser) -> Dict[str, Any]:
+    user_id = user["id"]
+    return _run(
+        get_request_agent(user_id).answer,
+        session_id,
+        payload.content,
+        user_id=user_id,
+    )
 
 
 @app.post("/api/sessions/{session_id}/hint")
-def hint(session_id: str) -> Dict[str, Any]:
-    return _run(get_agent().hint, session_id)
+def hint(session_id: str, user: CurrentUser) -> Dict[str, Any]:
+    user_id = user["id"]
+    return _run(get_request_agent(user_id).hint, session_id, user_id=user_id)
 
 
 @app.post("/api/sessions/{session_id}/skip")
-def skip(session_id: str) -> Dict[str, Any]:
-    return _run(get_agent().skip_question, session_id)
+def skip(session_id: str, user: CurrentUser) -> Dict[str, Any]:
+    user_id = user["id"]
+    return _run(get_request_agent(user_id).skip_question, session_id, user_id=user_id)
 
 
 @app.post("/api/sessions/{session_id}/finish")
-def finish(session_id: str) -> Dict[str, Any]:
-    return _run(get_agent().finish, session_id)
+def finish(session_id: str, user: CurrentUser) -> Dict[str, Any]:
+    user_id = user["id"]
+    return _run(get_request_agent(user_id).finish, session_id, user_id=user_id)
 
 
 # ------------------------------ 静态资源 ------------------------------

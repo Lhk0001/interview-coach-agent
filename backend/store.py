@@ -11,7 +11,14 @@ from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.orm import Session
 
 from . import db
-from .models import EvaluationModel, MessageModel, ReportModel, SessionModel
+from .models import (
+    AuthTokenModel,
+    EvaluationModel,
+    MessageModel,
+    ReportModel,
+    SessionModel,
+    UserModel,
+)
 
 _SESSION_FIELDS = {
     "title",
@@ -114,13 +121,110 @@ def _report_dict(row: ReportModel) -> Dict[str, Any]:
     }
 
 
+# ------------------------------- users -------------------------------
+
+
+def _user_dict(row: UserModel) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "username": row.username,
+        "created_at": _fmt(row.created_at),
+    }
+
+
+def create_user(username: str, password_hash: str) -> Dict[str, Any]:
+    """创建账号；用户名已存在时抛 ValueError（含并发唯一约束兜底）。"""
+    ts = now()
+    row = UserModel(
+        id=uuid4().hex[:16],
+        username=username,
+        password_hash=password_hash,
+        created_at=ts,
+    )
+    with _scope() as session:
+        exists = session.scalars(
+            select(UserModel).where(UserModel.username == username)
+        ).first()
+        if exists is not None:
+            raise ValueError("用户名已存在，请更换一个")
+        session.add(row)
+        session.flush()
+        return _user_dict(row)
+
+
+def get_user(user_id: str) -> Optional[Dict[str, Any]]:
+    with _scope() as session:
+        row = session.get(UserModel, user_id)
+        return _user_dict(row) if row else None
+
+
+def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
+    """认证内部使用：返回含 password_hash 的记录，禁止直接返回给接口。"""
+    with _scope() as session:
+        row = session.scalars(
+            select(UserModel).where(UserModel.username == username)
+        ).first()
+        if row is None:
+            return None
+        return {
+            "id": row.id,
+            "username": row.username,
+            "password_hash": row.password_hash,
+            "created_at": _fmt(row.created_at),
+        }
+
+
+def create_auth_token(user_id: str, token_hash: str, expires_at: datetime) -> None:
+    row = AuthTokenModel(
+        token_hash=token_hash,
+        user_id=user_id,
+        expires_at=expires_at,
+        created_at=now(),
+    )
+    with _scope() as session:
+        session.add(row)
+
+
+def delete_auth_token(token_hash: str) -> None:
+    with _scope() as session:
+        row = session.get(AuthTokenModel, token_hash)
+        if row is not None:
+            session.delete(row)
+
+
+def delete_expired_tokens() -> int:
+    """清理已过期登录令牌，返回删除条数。"""
+    with _scope() as session:
+        rows = session.scalars(
+            select(AuthTokenModel).where(AuthTokenModel.expires_at <= now())
+        ).all()
+        for row in rows:
+            session.delete(row)
+        return len(rows)
+
+
+def get_user_by_token(token_hash: str) -> Optional[Dict[str, Any]]:
+    """按令牌哈希查登录用户（校验过期时间）；无效/过期返回 None。"""
+    with _scope() as session:
+        row = session.scalars(
+            select(UserModel)
+            .join(AuthTokenModel, AuthTokenModel.user_id == UserModel.id)
+            .where(
+                AuthTokenModel.token_hash == token_hash,
+                AuthTokenModel.expires_at > now(),
+            )
+        ).first()
+        return _user_dict(row) if row else None
+
+
 # ----------------------------- sessions -----------------------------
 
 
-def create_session(data: Dict[str, Any]) -> Dict[str, Any]:
+def create_session(data: Dict[str, Any], user_id: str) -> Dict[str, Any]:
     ts = now()
     row = SessionModel(
         id=uuid4().hex[:12],
+        user_id=user_id,
         title=data.get("title") or f"{data['job_role']} · {data['interview_type']}",
         job_role=data["job_role"],
         level=data["level"],
@@ -142,25 +246,31 @@ def create_session(data: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-def get_session(session_id: str) -> Optional[Dict[str, Any]]:
+def get_session(session_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+    """按会话 id + 归属用户查询；他人会话与不存在同样返回 None。"""
     with _scope() as session:
         row = session.get(SessionModel, session_id)
-        return _session_dict(row) if row else None
+        if row is None or row.user_id != user_id:
+            return None
+        return _session_dict(row)
 
 
-def list_sessions(limit: int = 50) -> List[Dict[str, Any]]:
+def list_sessions(user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
     with _scope() as session:
         rows = session.scalars(
-            select(SessionModel).order_by(SessionModel.updated_at.desc()).limit(limit)
+            select(SessionModel)
+            .where(SessionModel.user_id == user_id)
+            .order_by(SessionModel.updated_at.desc())
+            .limit(limit)
         ).all()
         return [_session_dict(row) for row in rows]
 
 
-def update_session(session_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+def update_session(session_id: str, user_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
     updates = {key: value for key, value in fields.items() if key in _SESSION_FIELDS}
     with _scope() as session:
         row = session.get(SessionModel, session_id)
-        if row is None:
+        if row is None or row.user_id != user_id:
             return None
         if updates:
             for key, value in updates.items():
@@ -169,11 +279,11 @@ def update_session(session_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
         return _session_dict(row)
 
 
-def delete_session(session_id: str) -> bool:
+def delete_session(session_id: str, user_id: str) -> bool:
     """删除会话；messages / evaluations / reports 依赖 InnoDB 外键级联删除。"""
     with _scope() as session:
         row = session.get(SessionModel, session_id)
-        if row is None:
+        if row is None or row.user_id != user_id:
             return False
         session.delete(row)
     return True
@@ -326,8 +436,8 @@ def get_report(session_id: str) -> Optional[Dict[str, Any]]:
 # ------------------------------ 聚合读 ------------------------------
 
 
-def get_session_detail(session_id: str) -> Optional[Dict[str, Any]]:
-    session = get_session(session_id)
+def get_session_detail(session_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+    session = get_session(session_id, user_id)
     if not session:
         return None
     return {

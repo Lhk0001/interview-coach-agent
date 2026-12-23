@@ -1,20 +1,31 @@
-"""集中配置：项目路径、数据库、服务端口与大模型参数。
+"""集中配置：项目路径、数据库、服务端口、大模型参数与日志参数。
 
-配置来源优先级：环境变量 > 项目根目录 .env > 代码默认值。
+大模型配置优先级：
+请求级请求头（request，按请求隔离）
+> 登录用户自定义配置（runtime，按用户 id 持久化到本地文件）
+> 环境变量 > 项目根目录 .env > 代码默认值。
 """
 from __future__ import annotations
 
+import json
+import logging
 import os
+import re
+import tempfile
+import threading
+from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, Optional, Set
 
 try:
     from dotenv import load_dotenv
 except ImportError:  # pragma: no cover
     load_dotenv = None
 
+logger = logging.getLogger(__name__)
+
 APP_NAME = "面试陪练 Agent"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.6.0"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT_DIR / ".env"
@@ -31,6 +42,23 @@ DEFAULT_DATABASE_URL = (
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_MODEL = "deepseek-chat"
 MOCK_MODEL = "mock-interviewer"
+PLACEHOLDER_KEY_PREFIXES = ("sk-xxx", "your-")
+DEFAULT_LLM_CONFIG_DIR = str(ROOT_DIR / "data" / "users")
+_BASE_URL_PATTERN = re.compile(r"^https?://[^\s/]+")
+_USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# 请求级自定义模型配置请求头：用于 API 客户端自带 Key（仅当次请求生效，服务端不保存）
+LLM_API_KEY_HEADER = "X-LLM-API-Key"
+LLM_BASE_URL_HEADER = "X-LLM-Base-URL"
+LLM_MODEL_HEADER = "X-LLM-Model"
+_request_llm_override: ContextVar[Optional[Dict[str, str]]] = ContextVar(
+    "request_llm_override", default=None
+)
+
+# 登录用户自定义模型配置：内存缓存 + 每用户一个本地 JSON 文件（权限 0600，不写日志明文）
+_user_llm_cache: Dict[str, Dict[str, str]] = {}
+_user_llm_loaded: Set[str] = set()
+_runtime_llm_lock = threading.Lock()
 
 DEFAULT_LOG_LEVEL = "INFO"
 DEFAULT_LOG_FORMAT = "text"
@@ -61,6 +89,12 @@ def app_port() -> int:
         return int(os.getenv("APP_PORT") or DEFAULT_PORT)
     except ValueError:
         return DEFAULT_PORT
+
+
+def cookie_secure() -> bool:
+    """登录 Cookie 是否仅通过 HTTPS 发送（生产 HTTPS 部署时设为 true）。"""
+    load_env()
+    return (os.getenv("COOKIE_SECURE") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def log_level() -> str:
@@ -104,22 +138,275 @@ def log_backup_count() -> int:
     return _int_env("LOG_BACKUP_COUNT", DEFAULT_LOG_BACKUP_COUNT, 0)
 
 
-def llm_settings() -> Dict[str, object]:
-    """读取大模型配置。未配置有效 Key（或 LLM_MODE=mock）时返回 mock 模式。"""
+# ------------------------------ API Key 脱敏 ------------------------------
+
+
+def is_placeholder_key(api_key: str) -> bool:
+    """判断 API Key 是否为空或仍为示例占位符。"""
+    key = (api_key or "").strip().lower()
+    return not key or key.startswith(PLACEHOLDER_KEY_PREFIXES)
+
+
+def mask_api_key(api_key: str) -> str:
+    """脱敏展示 API Key（仅保留首 3 位与末 4 位），用于接口返回与日志。"""
+    key = (api_key or "").strip()
+    if not key:
+        return ""
+    if len(key) <= 8:
+        return "****"
+    return f"{key[:3]}****{key[-4:]}"
+
+
+# ------------------------------ 每用户自定义 Key 存储 ------------------------------
+
+
+def llm_config_dir() -> str:
+    """每用户自定义配置的存储目录；环境变量 LLM_CONFIG_DIR 为空串时仅存内存、不落盘。"""
     load_env()
-    api_key = (os.getenv("LLM_API_KEY") or "").strip()
-    base_url = (os.getenv("LLM_BASE_URL") or DEFAULT_BASE_URL).strip()
-    model = (os.getenv("LLM_MODEL") or DEFAULT_MODEL).strip()
-    mode = (os.getenv("LLM_MODE") or "auto").strip().lower()
-    force_mock = (
-        mode == "mock"
-        or not api_key
-        or api_key.startswith("sk-xxx")
-        or api_key.startswith("your-")
-    )
+    raw = os.getenv("LLM_CONFIG_DIR")
+    if raw is None:
+        return DEFAULT_LLM_CONFIG_DIR
+    return raw.strip()
+
+
+def _user_llm_path(user_id: str) -> Optional[Path]:
+    if not user_id or not _USER_ID_PATTERN.match(user_id):
+        return None
+    dir_value = llm_config_dir()
+    if not dir_value:
+        return None
+    return Path(dir_value) / f"{user_id}.json"
+
+
+def _read_user_llm_file(user_id: str) -> Optional[Dict[str, str]]:
+    path = _user_llm_path(user_id)
+    if path is None or not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "用户模型配置文件无法读取，已忽略",
+            extra={"user_id": user_id, "file": str(path), "error": f"{type(exc).__name__}: {exc}"},
+        )
+        return None
+    if not isinstance(raw, dict):
+        logger.warning("用户模型配置文件格式错误，已忽略", extra={"user_id": user_id, "file": str(path)})
+        return None
+    api_key = str(raw.get("api_key") or "").strip()
+    if is_placeholder_key(api_key):
+        logger.warning("用户模型配置文件缺少有效 API Key，已忽略", extra={"user_id": user_id})
+        return None
+    base_url = str(raw.get("base_url") or DEFAULT_BASE_URL).strip()
+    model = str(raw.get("model") or DEFAULT_MODEL).strip()
+    return {"api_key": api_key, "base_url": base_url, "model": model}
+
+
+def _load_user_llm(user_id: str) -> Optional[Dict[str, str]]:
+    with _runtime_llm_lock:
+        if user_id in _user_llm_loaded:
+            cached = _user_llm_cache.get(user_id)
+            return dict(cached) if cached else None
+    record = _read_user_llm_file(user_id)
+    with _runtime_llm_lock:
+        _user_llm_loaded.add(user_id)
+        if record:
+            _user_llm_cache[user_id] = record
+        else:
+            _user_llm_cache.pop(user_id, None)
+    return dict(record) if record else None
+
+
+def _persist_user_llm(user_id: str, data: Optional[Dict[str, str]]) -> bool:
+    """把某用户的配置原子写入本地文件（data 为 None 时删除）；失败仅告警不抛异常。"""
+    path = _user_llm_path(user_id)
+    if path is None:
+        return False
+    try:
+        if data is None:
+            if path.exists():
+                path.unlink()
+            return True
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".llm_user.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return True
+    except OSError as exc:
+        logger.warning(
+            "用户模型配置无法写入本地文件，仅内存生效",
+            extra={"user_id": user_id, "file": str(path), "error": f"{type(exc).__name__}: {exc}"},
+        )
+        return False
+
+
+def set_runtime_llm_config(
+    user_id: str, api_key: str = "", base_url: str = "", model: str = ""
+) -> Dict[str, Any]:
+    """保存某登录用户的自定义模型配置并持久化到 ``data/users/<user_id>.json``。
+
+    ``api_key`` 留空且该用户已有配置时沿用原 Key，仅更新 Base URL / 模型；
+    ``base_url`` / ``model`` 留空时取默认值或已有值。
+    """
+    existing = _load_user_llm(user_id) or {}
+    with _runtime_llm_lock:
+        cached = _user_llm_cache.get(user_id) or existing
+        key = (api_key or "").strip() or str(cached.get("api_key", ""))
+        if not key:
+            raise ValueError("请填写 API Key")
+        base = (base_url or "").strip() or str(cached.get("base_url", "")) or DEFAULT_BASE_URL
+        name = (model or "").strip() or str(cached.get("model", "")) or DEFAULT_MODEL
+        record = {"api_key": key, "base_url": base, "model": name}
+        _user_llm_cache[user_id] = record
+        _user_llm_loaded.add(user_id)
+    _persist_user_llm(user_id, record)
+    return llm_public_settings(user_id)
+
+
+def clear_runtime_llm_config(user_id: str) -> None:
+    """清除某用户的自定义模型配置（内存 + 本地文件），恢复环境变量 / .env 默认配置。"""
+    with _runtime_llm_lock:
+        _user_llm_cache.pop(user_id, None)
+        _user_llm_loaded.add(user_id)
+    _persist_user_llm(user_id, None)
+
+
+def load_runtime_llm_config(user_id: str) -> bool:
+    """从本地文件加载某用户的自定义配置；文件缺失/损坏时告警忽略（不打印 Key）。"""
+    return _load_user_llm(user_id) is not None
+
+
+def has_runtime_llm_config(user_id: Optional[str]) -> bool:
+    return bool(user_id) and _load_user_llm(str(user_id)) is not None
+
+
+def reset_runtime_llm_cache() -> None:
+    """清空用户模型配置的内存缓存（服务重启/测试隔离时调用，不改动磁盘文件）。"""
+    with _runtime_llm_lock:
+        _user_llm_cache.clear()
+        _user_llm_loaded.clear()
+
+
+# ------------------------------ 请求级 Key（ContextVar） ------------------------------
+
+
+def _clean_base_url(value: str) -> str:
+    candidate = (value or "").strip()[:300]
+    return candidate if _BASE_URL_PATTERN.match(candidate) else ""
+
+
+def set_request_llm_override(api_key: str = "", base_url: str = "", model: str = "") -> Token:
+    """从请求头写入请求级模型配置（ContextVar）；Key 无效或缺失时清空为 None。
+
+    请求级配置只存在于当前请求上下文，不落盘、不写日志、不影响其他请求。
+    """
+    key = (api_key or "").strip()[:300]
+    if not key or is_placeholder_key(key) or len(key) < 8:
+        return _request_llm_override.set(None)
+    record = {
+        "api_key": key,
+        "base_url": _clean_base_url(base_url),
+        "model": (model or "").strip()[:120],
+    }
+    return _request_llm_override.set(record)
+
+
+def reset_request_llm_override(token: Token) -> None:
+    _request_llm_override.reset(token)
+
+
+def has_request_llm_override() -> bool:
+    return _request_llm_override.get() is not None
+
+
+# ------------------------------ 解析与公开信息 ------------------------------
+
+
+def _resolve_llm(
+    api_key: str, base_url: str, model: str, mode: str, active_source: str
+) -> Dict[str, object]:
+    force_mock = mode == "mock" or is_placeholder_key(api_key)
     return {
         "mock": force_mock,
         "api_key": "" if force_mock else api_key,
         "base_url": base_url,
         "model": MOCK_MODEL if force_mock else model,
+        "source": "mock" if force_mock else active_source,
+    }
+
+
+def llm_settings(user_id: Optional[str] = None) -> Dict[str, object]:
+    """读取当前生效的大模型配置。
+
+    优先级：请求级请求头 > 当前登录用户自定义配置 > 环境变量 / .env > 默认值；
+    未配置有效 Key 时返回 mock 模式。
+    """
+    load_env()
+    request_override = _request_llm_override.get()
+    if request_override is not None:
+        api_key = str(request_override.get("api_key", "")).strip()
+        base_url = (
+            str(request_override.get("base_url", "")).strip()
+            or (os.getenv("LLM_BASE_URL") or DEFAULT_BASE_URL).strip()
+        )
+        model = (
+            str(request_override.get("model", "")).strip()
+            or (os.getenv("LLM_MODEL") or DEFAULT_MODEL).strip()
+        )
+        return _resolve_llm(api_key, base_url, model, "auto", "request")
+
+    if user_id:
+        override = _load_user_llm(str(user_id))
+        if override is not None:
+            api_key = str(override.get("api_key", "")).strip()
+            base_url = str(override.get("base_url") or DEFAULT_BASE_URL).strip()
+            model = str(override.get("model") or DEFAULT_MODEL).strip()
+            return _resolve_llm(api_key, base_url, model, "auto", "runtime")
+
+    api_key = (os.getenv("LLM_API_KEY") or "").strip()
+    base_url = (os.getenv("LLM_BASE_URL") or DEFAULT_BASE_URL).strip()
+    model = (os.getenv("LLM_MODEL") or DEFAULT_MODEL).strip()
+    mode = (os.getenv("LLM_MODE") or "auto").strip().lower()
+    return _resolve_llm(api_key, base_url, model, mode, "env")
+
+
+def llm_source(user_id: Optional[str] = None) -> str:
+    """当前模型配置来源：request（请求头）、runtime（用户自定义）、env 或 mock。"""
+    return str(llm_settings(user_id)["source"])
+
+
+def _user_llm_persisted(user_id: Optional[str]) -> bool:
+    if not user_id:
+        return False
+    path = _user_llm_path(str(user_id))
+    return bool(path and path.is_file())
+
+
+def llm_public_settings(user_id: Optional[str] = None) -> Dict[str, Any]:
+    """可公开返回的模型配置（不含明文 Key）。"""
+    settings = llm_settings(user_id)
+    api_key = str(settings["api_key"])
+    mock = bool(settings["mock"])
+    source = str(settings["source"])
+    return {
+        "mode": "mock" if mock else "api",
+        "model": str(settings["model"]),
+        "base_url": str(settings["base_url"]),
+        "source": source,
+        "has_api_key": bool(api_key),
+        "api_key_masked": mask_api_key(api_key),
+        "persisted": source == "env" or (source == "runtime" and _user_llm_persisted(user_id)),
+        # request 级配置由调用方随请求携带，服务端不持久化
     }

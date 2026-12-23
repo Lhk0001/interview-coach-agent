@@ -16,3 +16,18 @@ class SessionCreate(BaseModel):
 
 class AnswerIn(BaseModel):
     content: str = Field(min_length=1, max_length=8000)
+
+
+class AuthIn(BaseModel):
+    """注册 / 登录请求体（业务校验在路由内完成，返回统一中文 400）。"""
+
+    username: str = Field(default="", max_length=64)
+    password: str = Field(default="", max_length=128)
+
+
+class LlmConfigIn(BaseModel):
+    """登录用户的自定义模型配置：按用户隔离保存，不写库、不落日志明文。"""
+
+    api_key: str = Field(default="", max_length=300)
+    base_url: str = Field(default="", max_length=300)
+    model: str = Field(default="", max_length=120)

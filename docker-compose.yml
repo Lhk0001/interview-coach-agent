@@ -40,10 +40,14 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FORMAT: ${LOG_FORMAT:-json}
       LOG_FILE: ${LOG_FILE:-/app/logs/app.log}
+      LLM_CONFIG_DIR: ${LLM_CONFIG_DIR:-/app/data/users}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
     volumes:
       - app-logs:/app/logs
+      - app-data:/app/data
     restart: unless-stopped
 
 volumes:
   mysql-data:
   app-logs:
+  app-data:

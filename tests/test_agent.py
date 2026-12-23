@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from backend import prompts, store
+from backend import prompts, security, store
 from backend.agent import AgentError, InterviewAgent
 
 LONG_ANSWER = (
@@ -19,7 +19,12 @@ def agent():
     return InterviewAgent()
 
 
-def _create(agent: InterviewAgent, max_questions: int = 3):
+@pytest.fixture()
+def user_id():
+    return store.create_user("agent_user", security.hash_password("pass-123456"))["id"]
+
+
+def _create(agent: InterviewAgent, user_id: str, max_questions: int = 3):
     return agent.create_session(
         {
             "job_role": "AI应用开发工程师",
@@ -29,18 +34,19 @@ def _create(agent: InterviewAgent, max_questions: int = 3):
             "max_questions": max_questions,
             "resume_text": "",
             "jd_text": "",
-        }
+        },
+        user_id,
     )
 
 
-def test_short_answer_triggers_followup_then_advances(agent):
-    detail = _create(agent)
+def test_short_answer_triggers_followup_then_advances(agent, user_id):
+    detail = _create(agent, user_id)
     sid = detail["session"]["id"]
     assert detail["session"]["status"] == "ongoing"
     assert detail["progress"] == {"current": 1, "total": 3, "followup_count": 0}
     assert [m["msg_type"] for m in detail["messages"]] == ["opening", "question"]
 
-    res = agent.answer(sid, SHORT_ANSWER)
+    res = agent.answer(sid, SHORT_ANSWER, user_id)
     assert res["action"] == "followup"
     assert res["evaluation"]["verdict"] == "followup"
     assert res["evaluation"]["score"] < 60
@@ -48,7 +54,7 @@ def test_short_answer_triggers_followup_then_advances(agent):
     assert res["detail"]["progress"]["followup_count"] == 1
     assert res["detail"]["messages"][-1]["msg_type"] == "followup"
 
-    res = agent.answer(sid, LONG_ANSWER)
+    res = agent.answer(sid, LONG_ANSWER, user_id)
     assert res["action"] == "next"
     assert res["evaluation"]["verdict"] == "pass"
     assert res["detail"]["progress"] == {"current": 2, "total": 3, "followup_count": 0}
@@ -56,13 +62,13 @@ def test_short_answer_triggers_followup_then_advances(agent):
     assert res["detail"]["messages"][-1]["msg_type"] == "question"
 
 
-def test_flow_reaches_report_after_last_question(agent):
-    sid = _create(agent)["session"]["id"]
-    res = agent.answer(sid, LONG_ANSWER)  # 第 1 题 -> 第 2 题
+def test_flow_reaches_report_after_last_question(agent, user_id):
+    sid = _create(agent, user_id)["session"]["id"]
+    res = agent.answer(sid, LONG_ANSWER, user_id)  # 第 1 题 -> 第 2 题
     assert res["action"] == "next"
-    res = agent.answer(sid, LONG_ANSWER)  # 第 2 题 -> 第 3 题
+    res = agent.answer(sid, LONG_ANSWER, user_id)  # 第 2 题 -> 第 3 题
     assert res["action"] == "next"
-    res = agent.answer(sid, LONG_ANSWER)  # 第 3 题 -> 结束并生成报告
+    res = agent.answer(sid, LONG_ANSWER, user_id)  # 第 3 题 -> 结束并生成报告
     assert res["action"] == "finished"
 
     detail = res["detail"]
@@ -74,66 +80,83 @@ def test_flow_reaches_report_after_last_question(agent):
     assert len(report["question_summaries"]) == 3
 
     with pytest.raises(AgentError) as exc:
-        agent.answer(sid, LONG_ANSWER)
+        agent.answer(sid, LONG_ANSWER, user_id)
     assert exc.value.status_code == 400
 
 
-def test_followup_limit_is_two(agent):
-    sid = _create(agent)["session"]["id"]
-    res = agent.answer(sid, SHORT_ANSWER)
+def test_followup_limit_is_two(agent, user_id):
+    sid = _create(agent, user_id)["session"]["id"]
+    res = agent.answer(sid, SHORT_ANSWER, user_id)
     assert res["action"] == "followup"
-    res = agent.answer(sid, SHORT_ANSWER)
+    res = agent.answer(sid, SHORT_ANSWER, user_id)
     assert res["action"] == "followup"
     assert res["detail"]["progress"]["followup_count"] == 2
 
-    res = agent.answer(sid, SHORT_ANSWER)  # 追问次数用尽，强制进入下一题
+    res = agent.answer(sid, SHORT_ANSWER, user_id)  # 追问次数用尽，强制进入下一题
     assert res["evaluation"]["verdict"] == "pass"
     assert res["action"] == "next"
     assert res["detail"]["progress"]["followup_count"] == 0
 
 
-def test_hint_skip_and_finish(agent):
-    sid = _create(agent)["session"]["id"]
+def test_hint_skip_and_finish(agent, user_id):
+    sid = _create(agent, user_id)["session"]["id"]
 
-    hint_res = agent.hint(sid)
+    hint_res = agent.hint(sid, user_id)
     assert hint_res["hint"]
     assert hint_res["detail"]["messages"][-1]["msg_type"] == "hint"
 
-    res = agent.skip_question(sid)  # 跳过第 1 题 -> 第 2 题
+    res = agent.skip_question(sid, user_id)  # 跳过第 1 题 -> 第 2 题
     assert res["action"] == "next"
     assert res["detail"]["progress"]["current"] == 2
     assert res["detail"]["messages"][-1]["msg_type"] == "question"
 
-    res = agent.finish(sid)
+    res = agent.finish(sid, user_id)
     assert res["detail"]["session"]["status"] == "finished"
     assert res["detail"]["report"]["overall_score"] == 0.0
     assert "没有完成任何题目" in res["detail"]["report"]["summary"]
 
     # 已结束的会话重复调用 finish 直接返回报告
-    again = agent.finish(sid)
+    again = agent.finish(sid, user_id)
     assert again["detail"]["report"]["overall_score"] == 0.0
 
 
-def test_error_cases(agent):
+def test_error_cases(agent, user_id):
     with pytest.raises(AgentError) as exc:
-        agent.answer("not-exist", "x")
+        agent.answer("not-exist", "x", user_id)
     assert exc.value.status_code == 404
 
     with pytest.raises(AgentError) as exc:
-        agent.hint("not-exist")
+        agent.hint("not-exist", user_id)
     assert exc.value.status_code == 404
 
-    sid = _create(agent)["session"]["id"]
+    sid = _create(agent, user_id)["session"]["id"]
     with pytest.raises(AgentError) as exc:
-        agent.answer(sid, "   ")
+        agent.answer(sid, "   ", user_id)
     assert exc.value.status_code == 400
 
-    res = agent.finish(sid)
+    res = agent.finish(sid, user_id)
     assert res["detail"]["session"]["status"] == "finished"
     with pytest.raises(AgentError):
-        agent.hint(sid)
+        agent.hint(sid, user_id)
     with pytest.raises(AgentError):
-        agent.skip_question(sid)
+        agent.skip_question(sid, user_id)
+
+
+def test_other_user_cannot_access_session(agent, user_id):
+    other = store.create_user("other_user", security.hash_password("pass-123456"))["id"]
+    sid = _create(agent, user_id)["session"]["id"]
+
+    for call in (
+        lambda: agent.answer(sid, LONG_ANSWER, other),
+        lambda: agent.hint(sid, other),
+        lambda: agent.skip_question(sid, other),
+        lambda: agent.finish(sid, other),
+        lambda: agent.get_detail(sid, other),
+    ):
+        with pytest.raises(AgentError) as exc:
+            call()
+        assert exc.value.status_code == 404
+    assert agent.get_detail(sid, user_id)["session"]["status"] == "ongoing"
 
 
 def test_normalize_evaluation_clamps_and_defaults():

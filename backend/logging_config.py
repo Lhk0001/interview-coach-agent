@@ -151,7 +151,7 @@ def _attach_uvicorn_loggers() -> None:
 
 def _silence_noisy_loggers() -> None:
     """HTTP 客户端库在 DEBUG 下可能输出请求头（含 Authorization），统一压到 WARNING。"""
-    for name in ("httpx", "httpcore", "openai"):
+    for name in ("httpx", "httpx2", "httpcore", "httpcore2", "openai"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
@@ -160,6 +160,22 @@ def _remove_app_handlers(root: logging.Logger) -> None:
         if getattr(handler, "_app_handler", False):
             root.removeHandler(handler)
             handler.close()
+
+
+class _DynamicStdout:
+    """始终写入当前 sys.stdout（兼容 pytest 捕获流切换/关闭，避免绑定过期流）。"""
+
+    def write(self, message: str) -> int:
+        stream = sys.stdout
+        if stream is None or getattr(stream, "closed", False):
+            return len(message)
+        return stream.write(message)
+
+    def flush(self) -> None:
+        stream = sys.stdout
+        if stream is None or getattr(stream, "closed", False):
+            return
+        stream.flush()
 
 
 def setup_logging(*, force: bool = False) -> None:
@@ -182,7 +198,7 @@ def setup_logging(*, force: bool = False) -> None:
     _remove_app_handlers(root)
     root.setLevel(level)
 
-    console = logging.StreamHandler(sys.stdout)
+    console = logging.StreamHandler(_DynamicStdout())  # type: ignore[arg-type]
     console.setLevel(level)
     console.setFormatter(formatter)
     console.addFilter(RequestIdFilter())

@@ -1,6 +1,6 @@
 # 代码讲解（Code Walkthrough）
 
-> 对应版本：`0.4.0`（FastAPI + Vue 3 + MySQL 8 + uv）
+> 对应版本：`0.6.0`（FastAPI + Vue 3 + MySQL 8 + uv）
 >
 > 本文档是项目的「逐模块代码导读」，面向第一次接手或想深入理解实现的人。
 > 维护约定：改动 `backend/`、`frontend/`、测试、脚本或环境变量时，同步更新对应章节与 [CHANGELOG](../CHANGELOG.md)。
@@ -29,21 +29,21 @@
 以「候选人提交回答」为例：
 
 ```
-浏览器（Vue 组件，App.vue 持有全部状态）
+浏览器（Vue 组件，App.vue 持有登录态与全部状态；Cookie 自动携带 ic_session）
    │  api.js: fetch('/api/sessions/{id}/answer', {content})
    ▼
 Vite dev server (5173) ── /api 代理（vite.config.js） ──▶ FastAPI (8100)
                                                               │
-                     main.py：Pydantic 校验 → _run() 调 agent.answer()
+                     main.py：认证依赖（CurrentUser）→ Pydantic 校验 → _run() 调 agent.answer()
                                                               ▼
-                     agent.py：状态机编排（评估 → 追问/换题/结束）
-                        ├─ store.py：写 messages / evaluations / reports / sessions
+                     agent.py：先用 user_id 校验会话归属，再做状态机编排（评估 → 追问/换题/结束）
+                        ├─ store.py：写 messages / evaluations / reports / sessions（会话按 user_id 过滤）
                         │      └─ db.py：session_scope 事务 + SQLAlchemy 引擎
-                        │             └─ models.py：ORM 映射 4 张 MySQL 表
+                        │             └─ models.py：ORM 映射 6 张 MySQL 表
                         ├─ prompts.py：拼提示词
-                        └─ llm.py：调大模型（或 Mock）
+                        └─ llm.py：调大模型（或 Mock；build_llm(user_id) 使用当前用户/请求头配置）
                                                               │
-                     返回 {evaluation, action, detail} ◀───────┘
+                     返回 {evaluation, action, detail} ◄───────┘
    │
    ▼
 App.vue: detail.value = res.detail（整体替换）→ 页面响应式重渲染
@@ -51,9 +51,11 @@ App.vue: detail.value = res.detail（整体替换）→ 页面响应式重渲染
 
 **核心约定**
 
+- 除健康检查与登录/注册外，所有接口要求登录；数据按当前用户 `user_id` 隔离，访问他人会话统一返回 404。
 - 所有写接口都返回**整个会话详情 `detail`**（`session` + `messages` + `evaluations` + `report` + `progress`），前端整体替换，不做增量合并。
 - 业务异常统一为 `AgentError(message, status_code)`，由 `main._run()` 映射成 HTTP 状态码；模型/数据库等基础设施异常在各自边界转成 `AgentError` / `RuntimeError`。
 - 每个请求经过访问日志中间件：`X-Request-ID` 贯穿访问日志、业务日志与模型调用日志，响应头回传；2xx INFO、4xx WARNING、5xx ERROR，未捕获异常统一返回 500 JSON。
+- 请求头 `X-LLM-API-Key` / `X-LLM-Base-URL` / `X-LLM-Model` 可临时覆盖模型配置，中间件写入请求级 `ContextVar`，路由通过 `get_request_agent(user_id)` 使用该请求专属的 LLM 客户端。
 
 ---
 
@@ -61,33 +63,41 @@ App.vue: detail.value = res.detail（整体替换）→ 页面响应式重渲染
 
 | 文件 | 职责 | 依赖 |
 |---|---|---|
-| `main.py` | 路由、参数校验、错误映射、静态资源托管、启动入口 | `agent` `store` `schemas` `llm` `prompts` `config` |
-| `schemas.py` | 请求体 Pydantic 模型（`SessionCreate`、`AnswerIn`） | — |
-| `config.py` | 集中配置：路径、端口、`DATABASE_URL`、LLM 参数、日志参数与 Mock 判定 | — |
+| `main.py` | 路由、认证/业务鉴权依赖、参数校验、错误映射、请求级 Key 中间件、静态资源托管、启动入口 | `auth` `security` `agent` `store` `schemas` `llm` `prompts` `config` |
+| `auth.py` | 登录令牌签发与撤销、Cookie/Bearer 读取、`get_current_user` / `get_optional_user` 依赖 | `config` `security` `store` |
+| `security.py` | scrypt 密码哈希与校验、随机令牌、令牌 SHA-256、用户名/密码格式校验 | — |
+| `schemas.py` | 请求体 Pydantic 模型（`SessionCreate`、`AnswerIn`、`AuthIn`、`LlmConfigIn`） | — |
+| `config.py` | 集中配置：路径、端口、`DATABASE_URL`、LLM 参数、每用户自定义 Key、日志参数、`COOKIE_SECURE` 与 Mock 判定 | — |
 | `logging_config.py` | 日志系统：根日志器、JSON/文本格式、请求 ID 上下文、uvicorn 日志接入 | `config` |
-| `db.py` | SQLAlchemy 引擎单例、事务上下文、建库建表、连接错误提示 | `config` `models` |
-| `models.py` | 4 张表的 ORM 定义（InnoDB / utf8mb4 / JSON / 外键级联） | — |
-| `store.py` | 面向业务的字典结构 CRUD：会话、消息、评估、报告 | `db` `models` |
+| `db.py` | SQLAlchemy 引擎单例、事务上下文、建库建表、旧库兼容迁移、连接错误提示 | `config` `models` |
+| `models.py` | 6 张表的 ORM 定义（InnoDB / utf8mb4 / JSON / 外键级联） | — |
+| `store.py` | 面向业务的字典结构 CRUD：用户 / 登录令牌 / 会话（按 `user_id` 隔离）/ 消息 / 评估 / 报告 | `db` `models` |
 | `llm.py` | OpenAI 兼容 Chat Completions 封装、JSON 稳健解析、Mock 降级 | `config` |
 | `prompts.py` | 人设提示词、各环节模板、岗位预设、Mock 题库 | — |
-| `agent.py` | **核心**：面试状态机、追问策略、评估归一化、报告生成与兜底 | `store` `prompts` `llm` |
+| `agent.py` | **核心**：面试状态机、追问策略、评估归一化、报告生成与兜底（全部方法按 `user_id` 校验归属） | `store` `prompts` `llm` |
 
 ### 2.1 `config.py`
 
-配置优先级：**环境变量 > 项目根目录 `.env` > 代码默认值**。
+配置优先级：**请求级自定义配置（请求头，按请求隔离）> 登录用户自定义配置（`data/users/<用户ID>.json`）> 环境变量 > 项目根目录 `.env` > 代码默认值**。
 
 - `load_env()`：`python-dotenv` 读取 `.env`，`override=False`（真实环境变量优先，测试可覆盖）。
 - `database_url()`：返回 `DATABASE_URL`；未配置时用 `DEFAULT_DATABASE_URL`（compose 起的 MySQL：`127.0.0.1:3307/interview_coach`）。
-- `app_host()` / `app_port()`：`APP_HOST`（默认 `127.0.0.1`）/ `APP_PORT`（默认 `8100`）。
-- `llm_settings()`：集中判定是否 Mock——`LLM_MODE=mock`、无 Key、或 Key 还是占位符（`sk-xxx` / `your-`）时返回 `mock=True`，否则返回真实配置。
+- `app_host()` / `app_port()`：`APP_HOST`（默认 `127.0.0.1`）/ `APP_PORT`（默认 `8100`）；`cookie_secure()` 读取 `COOKIE_SECURE`。
+- `llm_settings(user_id=None)`：集中判定是否 Mock——`LLM_MODE=mock`、无 Key、或 Key 还是占位符（`sk-xxx` / `your-`）时返回 `mock=True`，否则返回真实配置；额外带 `source`（`request` / `runtime` / `env` / `mock`）。
+- `set_request_llm_override()` / `reset_request_llm_override()` / `has_request_llm_override()`：请求级 Key（`X-LLM-API-Key` / `X-LLM-Base-URL` / `X-LLM-Model` 请求头），存入 `ContextVar`，仅当前请求生效；Key 为空/占位符/长度不足 8 时忽略，Base URL 非法时回退环境变量或默认值。
+- `set_runtime_llm_config(user_id, ...)` / `clear_runtime_llm_config(user_id)` / `has_runtime_llm_config(user_id)` / `load_runtime_llm_config(user_id)`：**按登录用户**保存自定义 Key / Base URL / 模型；内存缓存 `_user_llm_cache`（`threading.Lock` 保护）+ 每用户文件 `data/users/<user_id>.json`（原子写入、POSIX `0600`）；读取时懒加载，文件损坏/Key 无效告警忽略。
+- `llm_config_dir()`：用户配置目录，`LLM_CONFIG_DIR` 缺失用 `data/users`，显式空串则关闭持久化（仅内存）；`reset_runtime_llm_cache()` 清空内存缓存但不动文件（测试模拟重启用）。
+- `llm_public_settings(user_id=None)`：对外返回安全字段 `{mode, model, base_url, source, has_api_key, api_key_masked, persisted}`，永不返回明文 Key；`mask_api_key()` 仅保留首 3 位与末 4 位；`is_placeholder_key()` 统一占位符判定。
 - `log_level()` / `log_format()` / `log_file()` / `log_max_bytes()` / `log_backup_count()`：日志参数，非法值回退默认；`LOG_FILE` 缺失用 `logs/app.log`，显式设为空串则关闭文件输出。
 
 ### 2.2 `schemas.py`
 
 - `SessionCreate`：`job_role`(≤50)、`level`、`interview_type`、`difficulty`、`max_questions`(3~10)、`resume_text`(≤8000)、`jd_text`(≤6000)，全部有默认值。
 - `AnswerIn`：`content`(1~8000)。
+- `AuthIn`：`username`(≤64)、`password`(≤128)，格式规则在路由层用 `security.validate_*` 校验（中文 400）。
+- `LlmConfigIn`：`api_key`、`base_url`、`model`（均可留空，路由层按场景校验）。
 
-长度/范围由 Pydantic 校验，失败 422；业务规则（如岗位不能为空白）放在路由层返回 400。
+长度/范围由 Pydantic 校验，失败 422；业务规则（如岗位不能为空白、弱密码、占位符 Key）放在路由层返回 400。
 
 ### 2.3 `llm.py`
 
@@ -109,7 +119,7 @@ class LLMClient:
 
 - `chat()`：统一捕获 openai 异常 → `LLMError`；空内容也算异常。
 - `parse_json()`：容忍 ```json 代码块、前后解释文字（截取第一个 `{` 到最后一个 `}`）、要求结果必须是 `dict`。
-- `build_llm()`：读 `config.llm_settings()` 构造客户端。**全项目只有这里决定真实模型还是 Mock**。
+- `build_llm(user_id=None)`：读 `config.llm_settings(user_id)` 构造客户端。**全项目只有这里决定真实模型还是 Mock**。
 
 ### 2.4 `prompts.py`
 
@@ -245,17 +255,78 @@ async def access_log_middleware(request, call_next):
 | `llm.py` | 调用成功（`latency_ms/prompt_chars/response_chars/finish_reason/tokens`）、失败、空响应、JSON 解析降级（带截断 preview）；不打印正文与 API Key |
 | `db.py` | 引擎创建/重建、自动建库失败（DEBUG）、连接失败（ERROR）、事务回滚（WARNING）；连接串统一隐藏密码 |
 
+### 2.7 自定义 API Key 链路（登录用户隔离）
+
+当前有三层配置，优先级：**请求头（API 客户端）> 登录用户自定义配置 > 环境变量 / `.env`**。
+
+**登录用户自定义 Key（页面「我的 Key」走这条）**
+
+- 接口 `GET/POST/DELETE /api/llm/config` 都声明 `CurrentUser` 依赖，只读写当前登录用户自己的配置。
+- `config.set_runtime_llm_config(user_id, ...)` 写内存缓存 + 原子写 `data/users/<user_id>.json`（临时文件 + `os.replace`，`chmod 0600`）；`clear_runtime_llm_config(user_id)` 删除当前用户文件；`_load_user_llm` 首次读取时从文件懒加载，损坏文件只告警忽略。
+- `GET /api/health` 通过可选认证依赖 `OptionalUser` 获取当前用户，调用 `config.llm_public_settings(user_id)` 返回当前用户生效模式（`source=runtime`）；未登录只反映 env/默认配置。
+- 路由使用 `get_request_agent(user_id)`：当请求头 Key 或当前用户自定义 Key 生效时，浅拷贝全局 Agent 模板并替换 `.llm = build_llm(user_id)`，每个用户一个专属 LLM 客户端；全局模板初始化时临时清空请求上下文，永远保持 env/默认配置，不会被某个用户的 Key 污染。
+
+**请求级 Key（API 客户端临时指定）**
+
+- 中间件解析 `X-LLM-API-Key` / `X-LLM-Base-URL` / `X-LLM-Model`，调用 `config.set_request_llm_override(...)` 写入 `ContextVar`（`finally` 中 reset）；同步路由在线程池中执行时上下文自动复制，请求间互不影响。
+- Key 无效（空/占位符/长度 <8）自动忽略；非法 Base URL 回退环境变量或默认值；请求头配置 `persisted=false`。
+
+**安全边界**
+
+- 明文 Key 不落库、不返回接口、不进日志（访问日志不记录请求头）；接口只返回 `api_key_masked`；用户配置目录在 `.gitignore` / `.dockerignore` 中，Docker 通过 `app-data` 卷持久化。
+- 每用户配置文件按 `user_id` 隔离，A 用户无法读取或覆盖 B 用户配置；清除只影响自己。
+- 生产 HTTPS 部署设置 `COOKIE_SECURE=true`。
+
+**前端**
+
+- `App.vue`：`showLlmSettings` / `llmConfig` / `llmBusy`；`modeText` 根据 `health.source` 显示「· 我的 Key」或「· 请求级 Key」；打开弹窗先 `GET /api/llm/config`，保存/清除后调用后端接口并同步 `health`，`persisted=false` 时提示重启后会失效。
+- `LlmSettingsModal.vue`：服务商预设（DeepSeek / 通义千问 / OpenAI / 本地 Ollama / 自定义）联动 Base URL 与模型；Key 输入支持显示/隐藏；已有 Key 时提示可留空保持不变；展示当前模式、来源（账号隔离已保存 / 仅本次运行 / 请求级 / 环境变量 / Mock）与脱敏 Key；`source=runtime` 时提供「清除我的 Key」。
+- `api.js`：封装认证与 LLM 配置接口，401 统一 dispatch `auth:unauthorized` 事件，兼容 FastAPI 422 数组型 `detail`。
+
+### 2.8 `auth.py` 与 `security.py`（登录隔离）
+
+**`security.py`（纯标准库）**
+
+- `hash_password`：`scrypt(n=2^14, r=8, p=1)` + 16 字节随机盐，格式 `scrypt$n$r$p$salt$hash`；`verify_password` 用 `hmac.compare_digest` 常量时间比较，格式错误返回 `False`。
+- `generate_token()`：`secrets.token_urlsafe(32)`；`hash_token()`：`SHA-256`，数据库只存哈希。
+- `validate_username`（2~32 位中文/字母/数字/`_.-`）、`validate_password`（6~72 位）。
+
+**`auth.py`**
+
+- `extract_token`：优先 Cookie `ic_session`，其次 `Authorization: Bearer`。
+- `resolve_user`：按令牌哈希查询 `store.get_user_by_token`（联表校验 `expires_at > now`）。
+- `get_current_user`：无效/缺失抛 401（`WWW-Authenticate: Bearer`）；`get_optional_user`：用于健康检查按登录态返回个性化配置。
+- `issue_token`：生成令牌、写 `auth_tokens`（存哈希 + 过期时间，TTL 7 天）并返回明文仅用于写 Cookie；`set_auth_cookie`：`HttpOnly`、`SameSite=Lax`、`Secure=config.cookie_secure()`；登出按哈希删除记录并清 Cookie。
+
+**认证路由（`main.py`）**
+
+| 路由 | 行为 |
+|---|---|
+| `POST /api/auth/register` | 校验用户名/密码 → 查重 → 写入 `users` → 签发令牌写 Cookie → 201 `{user}` |
+| `POST /api/auth/login` | 查用户 + 校验密码，失败统一 401「用户名或密码错误」→ 签发令牌写 Cookie |
+| `POST /api/auth/logout` | 删除当前令牌并清 Cookie |
+| `GET /api/auth/me` | `CurrentUser` 依赖，返回当前用户 |
+
+**鉴权与越权处理**
+
+- 会话接口、预设、LLM 配置全部声明 `CurrentUser = Annotated[dict, Depends(auth.get_current_user)]`；健康检查用 `OptionalUser`。
+- `agent.py` 的所有对外方法都要求 `user_id`：`_require_session` 通过 `store.get_session(session_id, user_id)` 校验归属，他人会话与不存在统一返回 404「会话不存在或无权访问」。
+- `store.list_sessions(user_id)`、`update_session(..., user_id)`、`delete_session(..., user_id)` 全部带用户条件；`sessions.user_id` 为外键并建索引。
+- 旧库兼容：`db._migrate_schema()` 在 `create_all` 后检测旧 `sessions` 缺少 `user_id` 时自动补列 / 索引 / 外键（历史会话 `user_id` 为 NULL，对所有用户不可见）。
+
 ---
 
 ## 3. 数据层：db / models / store
 
 数据库固定为 **MySQL 8.0**（InnoDB / utf8mb4）。这一层关注三件事：**连接怎么建、事务怎么管、SQL 怎么写**。
 
-### 3.1 `models.py` —— 四张表
+### 3.1 `models.py` —— 六张表
 
 | 表 | 主键 / 唯一约束 | 关键列 |
 |---|---|---|
-| `sessions` | PK `id VARCHAR(32)` | `title/job_role/level/interview_type/difficulty`、`max_questions`、`resume_text TEXT`、`jd_text TEXT`、`status VARCHAR(16)`、`current_index`、`followup_count`、`created_at/updated_at DATETIME` |
+| `users` | PK `id VARCHAR(32)`；UNIQUE `username` | `username VARCHAR(64)`、`password_hash VARCHAR(255)`（scrypt）、`created_at DATETIME` |
+| `auth_tokens` | PK `token_hash VARCHAR(64)` | `user_id`（FK→`users.id` ON DELETE CASCADE，索引）、`expires_at DATETIME`、`created_at DATETIME` |
+| `sessions` | PK `id VARCHAR(32)` | `user_id`（FK→`users.id` CASCADE，索引）、`title/job_role/level/interview_type/difficulty`、`max_questions`、`resume_text TEXT`、`jd_text TEXT`、`status VARCHAR(16)`、`current_index`、`followup_count`、`created_at/updated_at DATETIME` |
 | `messages` | PK `id BIGINT AUTO_INCREMENT` | `session_id`（FK→`sessions.id` ON DELETE CASCADE，索引）、`role`、`msg_type`、`content TEXT`、`question_index`、`created_at` |
 | `evaluations` | PK `id BIGINT AUTO_INCREMENT`；UNIQUE `(session_id, question_index)`（`uq_evaluations_session_question`） | `session_id`（FK CASCADE）、`message_id`、`question/answer TEXT`、`score DOUBLE`、`dimensions/strengths/weaknesses JSON`、`reference_answer TEXT`、`verdict`、`created_at` |
 | `reports` | PK `session_id`（FK CASCADE） | `overall_score`、`summary TEXT`、`dimensions/strengths/weaknesses/suggestions/question_summaries JSON`、`created_at` |
@@ -271,7 +342,7 @@ MYSQL_TABLE_ARGS = {
 ```
 
 - JSON 列用 SQLAlchemy `JSON` 类型，dict/list 自动序列化（`store.py` 不再手工 `json.dumps/loads`）。
-- 外键全部 `ondelete="CASCADE"`：删除会话时由 MySQL 原子级联删除子表。
+- 外键全部 `ondelete="CASCADE"`：删除会话时由 MySQL 原子级联删除子表；删除用户时级联清除令牌与会话。
 - 模型只做结构定义，不定义 `relationship`（本项目查询简单，`store.py` 用显式查询，避免懒加载陷阱）。
 
 ### 3.2 `db.py` —— 引擎与事务
@@ -308,24 +379,27 @@ def session_scope() -> Iterator[Session]:
 - `expire_on_commit=False`：commit 后仍可读取 ORM 对象属性（`store.py` 在事务内构造返回字典）。
 - `reset_engine()`：释放引擎，测试和切换配置用。
 - `ensure_database()`：把 URL 的 database 去掉后连服务器执行 `CREATE DATABASE IF NOT EXISTS ... utf8mb4`；账号无 CREATE 权限时静默返回 `False`（由后续 `create_all` 给出错误或用户预先建库）。
-- `init_db(drop_all=False)`：`drop_all`（测试用）+ `create_all`；捕获 `OperationalError` 转成带当前（隐藏密码的）连接串和操作提示的 `RuntimeError`。
+- `init_db(drop_all=False)`：`drop_all`（测试用）+ `create_all` + `_migrate_schema()`；捕获 `OperationalError` 转成带当前（隐藏密码的）连接串和操作提示的 `RuntimeError`。
+- `_migrate_schema()`：旧版 `sessions` 缺少 `user_id` 时自动执行 `ALTER TABLE` 补列、索引、外键（历史会话 `user_id` 为 NULL，对所有用户不可见），日志记录迁移告警。
 - `safe_database_url()`：`make_url(...).render_as_string(hide_password=True)`，日志/报错不泄露密码。
 
 ### 3.3 `store.py` —— 业务 CRUD
 
-对外函数签名与 SQLite 版本完全一致（`agent.py`、`main.py`、测试都不需要改），内部换成 ORM：
+内部用 ORM 实现；**所有会话函数都接收 `user_id` 并做归属过滤**：
 
 | 函数 | 实现要点 |
 |---|---|
-| `create_session` | 生成 `uuid4().hex[:12]` id；构造 `SessionModel` 后 `add + flush`，**在事务内**直接 `_session_dict(row)` 返回 |
-| `get_session` / `list_sessions` | `session.get()` / `select().order_by(updated_at.desc()).limit(limit)` |
-| `update_session` | 白名单字段（`_SESSION_FIELDS`）过滤后 `setattr`；有更新时刷新 `updated_at`；不存在返回 `None` |
-| `delete_session` | `session.delete(row)`，子表靠数据库 `ON DELETE CASCADE` 清理 |
+| `create_user` / `get_user` / `get_user_by_username` | 用户 CRUD；`get_user_by_username` 返回含 `password_hash` 的认证内部结构，接口不直接暴露 |
+| `create_auth_token` / `delete_auth_token` / `delete_expired_tokens` / `get_user_by_token` | 令牌表操作；`get_user_by_token` 联表校验 `expires_at > now()` |
+| `create_session(data, user_id)` | 生成 `uuid4().hex[:12]` id 并写入 `user_id`；构造 `SessionModel` 后 `add + flush`，**在事务内**直接 `_session_dict(row)` 返回 |
+| `get_session(session_id, user_id)` / `list_sessions(user_id)` | 按 id + `user_id` 过滤（他人会话返回 `None`）/ `select().where(user_id==).order_by(updated_at.desc()).limit(limit)` |
+| `update_session(session_id, user_id, **fields)` | 白名单字段（`_SESSION_FIELDS`）过滤后 `setattr`；有更新时刷新 `updated_at`；不属于当前用户或不存在返回 `None` |
+| `delete_session(session_id, user_id)` | 归属校验后 `session.delete(row)`，子表靠数据库 `ON DELETE CASCADE` 清理 |
 | `add_message` | 插入消息并 `UPDATE sessions SET updated_at=?`，保证侧栏按最近活动排序 |
 | `delete_message` | 评估失败时回滚刚写入的回答消息 |
 | `save_evaluation` | MySQL 方言 `INSERT ... ON DUPLICATE KEY UPDATE`（`sqlalchemy.dialects.mysql.insert`），同题多轮追问覆盖为最新评估 |
 | `save_report` | `session.merge(ReportModel(...))`（按主键存在即更新） |
-| `get_session_detail` | 聚合 session + messages + evaluations + report + progress 成接口结构 |
+| `get_session_detail(session_id, user_id)` | 先按 `user_id` 校验归属，再聚合 session + messages + evaluations + report + progress 成接口结构 |
 
 **评估 upsert**（同题追答覆盖）：
 
@@ -357,8 +431,8 @@ with _scope() as session:
 
 ### 4.1 工程入口
 
-- `frontend/vite.config.js`：`server.proxy['/api']` → `process.env.VITE_API_TARGET || 'http://127.0.0.1:8100'`。
-- `frontend/src/api.js`：`request(url, options)` 统一 `fetch`，非 2xx 抛 `Error(detail || 请求失败(status))`；`api` 对象封装全部接口。
+- `frontend/vite.config.js`：`server.proxy['/api']` → `process.env.VITE_API_TARGET || 'http://127.0.0.1:8100'`（同源代理使 HttpOnly Cookie 正常携带）。
+- `frontend/src/api.js`：`request(url, options)` 统一 `fetch`，非 2xx 抛带 `status` 的 `Error`；401 时 dispatch `auth:unauthorized` 事件；`api` 对象封装认证、LLM 配置、会话全部接口。
 - `frontend/src/main.js`：`createApp(App).use(...)` 挂载 + 引入 `style.css`。
 - `frontend/index.html`：挂载点 `#app` + 内联 SVG favicon（无外部资源）。
 
@@ -366,15 +440,19 @@ with _scope() as session:
 
 | 状态 | 说明 |
 |---|---|
-| `health` / `presets` | 后端模式与配置预设（决定表单选项） |
+| `authReady` / `user` | 是否完成登录态检查、当前登录用户（未登录渲染 `LoginView`） |
+| `health` / `presets` | 后端模式与配置预设（登录后加载） |
 | `detail` | 当前会话完整详情，**唯一业务数据源** |
-| `sessions` | 历史会话列表 |
+| `sessions` | 当前登录用户的历史会话列表 |
 | `draft` | 输入框草稿（在 App 层，发送成功才清空，失败保留） |
 | `busy` | `create / answer / hint / skip / finish / loading`，控制禁用与等待文案 |
 | `error` | 顶部错误条，6 秒自动消失 |
 | `showReport` | 报告抽屉开关 |
+| `showLlmSettings` / `llmConfig` / `llmBusy` | 「我的 Key」弹窗开关、当前生效脱敏配置、保存/清除中状态 |
 
 计算属性（`currentSession`、`report`、`status`、`progressPercent`、`busyText`、`modeText`）全部由 `detail` / `health` 派生，没有冗余状态。
+
+登录态流程：`onMounted` 调用 `GET /api/auth/me` 恢复登录态，成功则加载 `health` + `presets` + 会话列表；任何业务请求返回 401 时 `api.js` 派发 `auth:unauthorized`，App 清空状态并回到登录页；`onLogout` 调 `POST /api/auth/logout` 后清空状态。
 
 操作函数统一套路（`onCreate`、`onAnswer`、`onHint`、`onSkip`、`onFinish` 相同）：
 
@@ -399,17 +477,19 @@ async function onAnswer(text) {
 
 - `onSkip` / `onFinish` / `onDelete` 带 `window.confirm`。
 - `onRestart`：关闭报告、清空 `detail` 回到欢迎页。
-- `onMounted`：并发加载 `health` + `presets`；失败提示后端未启动；历史列表刷新失败静默。
+- `loadWorkspace`：并发加载 `health` + `presets` + 会话列表；失败提示后端未启动；401 交给全局事件处理。
 
 ### 4.3 组件
 
 | 组件 | 职责与关键实现 |
 |---|---|
+| `LoginView.vue` | 登录/注册卡片：切换 tab、基础校验（用户名 ≥2、密码 ≥6）、调用 `api.login` / `api.register`，成功后 `emit('authed', user)` |
 | `SessionForm.vue` | 本地表单：岗位预设或自定义、级别、难度、类型 chips、题量步进器（夹在 min/max）、可折叠简历/JD；校验非空岗位后 `emit('create', payload)` |
 | `SessionList.vue` | 渲染历史；点击 `open`；删除按钮 `@click.stop` 后 `delete`；`statusText()` 映射状态文案 |
 | `ChatPanel.vue` | 对话流 + 输入区。`v-model:draft` 透传草稿；`evalByMessage` 以 `message_id` 为键把评估卡挂到回答气泡下；`skip` 居中灰条、`hint` 黄色提示卡；`isInjecting` 时显示三点动画；`watch` 消息数 / busy / 状态 / 会话 id 自动滚底；`Ctrl/Cmd+Enter` 发送；结束态替换输入区为「查看复盘报告」 |
 | `EvalCard.vue` | 分数徽标（≥80 high / ≥60 mid / 其余 low）、verdict 标签、五维度进度条、亮点/不足两栏、`<details>` 参考要点 |
 | `ReportDrawer.vue` | 右侧滑出：圆环总分、等级、标签、维度条、优势/短板、建议列表、逐题回顾（按题号取评估里的参考要点）、关闭/再来一场 |
+| `LlmSettingsModal.vue` | 「我的 Key」弹窗：服务商预设、模型、Base URL、Key 输入（可显示/隐藏）、当前生效配置与脱敏 Key 展示、保存并启用 / 清除我的 Key / 取消；说明 Key 按账号隔离保存 |
 
 ### 4.4 数据流要点
 
@@ -424,7 +504,7 @@ async function onAnswer(text) {
 ### 5.1 脚本
 
 - `scripts/init_db.py`：先 `setup_logging()`，再 `db.ensure_database()` + `db.init_db()`，幂等；成功/失败通过日志输出（被 `run.bat` 和手动流程调用）。
-- `scripts/smoke_test.py`：以 `LLM_MODE=mock`、`LOG_LEVEL=WARNING`、`LOG_FILE=`（不落文件）子进程启动 uvicorn（端口 8010，使用业务库 `interview_coach`），用 `urllib` 走真实 HTTP：健康检查 → 预设 → 创建 → 短答追问 → 补答换题 → 提示 → 换题/跳过 → 结束报告 → 列表/详情/删除。
+- `scripts/smoke_test.py`：以 `LLM_MODE=mock`、`LOG_LEVEL=WARNING`、`LOG_FILE=`（不落文件）子进程启动 uvicorn（端口 8010，使用业务库 `interview_coach`），用带 CookieJar 的 `urllib` 走真实 HTTP：健康检查 → 注册并登录 → 预设 → 创建 → 短答追问 → 补答换题 → 提示 → 换题/跳过 → 结束报告 → 列表/详情/删除。
 - `scripts/mysql/init/01-init.sql`：compose 首次建数据卷时执行，创建 `interview_coach_test` 并给 `interview` 用户授予两个库的权限。
 
 ### 5.2 pytest
@@ -433,16 +513,19 @@ async function onAnswer(text) {
 
 1. `DATABASE_URL` 指向 `TEST_DATABASE_URL`（默认 `interview_coach_test`）；
 2. `LLM_MODE=mock`、清空 `LLM_API_KEY`；
-3. 日志固定 `LOG_LEVEL=INFO`、`LOG_FORMAT=text`、`LOG_FILE=`（不写文件，测试日志由 pytest caplog 捕获）；
-4. `db.reset_engine()` → `db.ensure_database()` → `db.init_db(drop_all=True)`（每用例清表重建，隔离数据）。
+3. 日志固定 `LOG_LEVEL=INFO`、`LOG_FORMAT=text`、`LOG_FILE=`（不写文件，测试日志由 pytest caplog 捕获）；`LLM_CONFIG_DIR=` 关闭用户 Key 文件持久化；
+4. `config.reset_runtime_llm_cache()` → `db.reset_engine()` → `db.ensure_database()` → `db.init_db(drop_all=True)`（每用例清表重建，隔离数据）；
+5. 提供 `default_user`（直接写库的测试账号）与 `auth_client`（登录后的 TestClient）fixture 供接口测试复用。
 
 | 文件 | 覆盖 |
 |---|---|
 | `tests/test_llm.py` | `parse_json` 容错、Mock 判定、有 Key 走 api 配置、`DATABASE_URL` 默认值与环境覆盖 |
-| `tests/test_store.py` | 会话 CRUD、评估 upsert（id 不变、内容覆盖）、级联删除清空四张表 |
-| `tests/test_agent.py` | 追问→补答→换题、答满自动出报告、追问上限 2 次、提示/跳过/提前结束/幂等 finish、异常分支、评估归一化 |
-| `tests/test_api.py` | TestClient：健康检查/预设、完整接口流、400/404/422 校验 |
+| `tests/test_store.py` | 用户创建、会话 CRUD、**按用户隔离**、评估 upsert（id 不变、内容覆盖）、级联删除清空子表 |
+| `tests/test_agent.py` | 追问→补答→换题、答满自动出报告、追问上限 2 次、提示/跳过/提前结束/幂等 finish、异常分支、评估归一化、他人会话越权 404 |
+| `tests/test_api.py` | 已登录 TestClient：健康检查/预设、完整接口流、400/404/422 校验 |
+| `tests/test_auth.py` | 未登录 401、注册/登录/登出、Cookie 属性、Bearer、过期令牌、密码哈希、重复注册、多用户会话隔离 |
 | `tests/test_logging.py` | 日志配置解析与非法值回退、JSON/文本格式与异常输出、请求 ID 校验与上下文、幂等初始化、文件日志写入、模型调用指标/失败/脱敏、访问日志、业务日志请求 ID 透传、未捕获异常 500、报告兜底日志 |
+| `tests/test_llm_config.py` | 请求级 Key 优先级/隔离/非法值忽略、请求专属 Agent、全局 Agent 不被污染、每用户自定义 Key 隔离与持久化、留空沿用旧 Key、脱敏与占位符、环境变量 Key 不泄露、日志不含明文 Key、参数校验 400 |
 
 ### 5.3 CI（`.github/workflows/ci.yml`）
 
@@ -452,8 +535,8 @@ async function onAnswer(text) {
 
 ### 5.4 Docker 与 compose
 
-- `Dockerfile` 两阶段：`node:20-alpine` 构建前端 → `python:3.11-slim` 内 `pip install uv` + `uv sync --frozen --no-dev`（把 `.venv/bin` 加入 PATH），创建 `/app/logs`，默认 `LOG_LEVEL=INFO`、`LOG_FORMAT=json`、`LOG_FILE=/app/logs/app.log`，复制 `backend/` 与 `frontend/dist`，健康检查打 `/api/health`。
-- `docker-compose.yml`：`mysql`（8.0，utf8mb4，健康检查，挂载 `mysql-data` 与初始化 SQL，映射 `127.0.0.1:3307:3306`）+ `app`（`depends_on: mysql condition: service_healthy`，`DATABASE_URL` 指向容器内 `mysql:3306`，`LOG_*` 可透传环境变量，日志卷 `app-logs:/app/logs` 持久化）。
+- `Dockerfile` 两阶段：`node:20-alpine` 构建前端 → `python:3.11-slim` 内 `pip install uv` + `uv sync --frozen --no-dev`（把 `.venv/bin` 加入 PATH），创建 `/app/logs` 与 `/app/data/users`，默认 `LOG_LEVEL=INFO`、`LOG_FORMAT=json`、`LOG_FILE=/app/logs/app.log`、`LLM_CONFIG_DIR=/app/data/users`、`COOKIE_SECURE=false`，复制 `backend/` 与 `frontend/dist`，健康检查打 `/api/health`。
+- `docker-compose.yml`：`mysql`（8.0，utf8mb4，健康检查，挂载 `mysql-data` 与初始化 SQL，映射 `127.0.0.1:3307:3306`）+ `app`（`depends_on: mysql condition: service_healthy`，`DATABASE_URL` 指向容器内 `mysql:3306`，`LOG_*` / `LLM_CONFIG_DIR` / `COOKIE_SECURE` 可透传环境变量，日志卷 `app-logs:/app/logs`、每用户 Key 配置卷 `app-data:/app/data` 持久化）。
 
 ---
 
@@ -468,6 +551,9 @@ async function onAnswer(text) {
 7. **UV 管理依赖**：`pyproject.toml` 声明 + `uv.lock` 锁定 + `.python-version` 固定版本；`[tool.uv] package = false` 表明这是应用而非库。
 8. **同步栈**：接口全部同步函数，FastAPI 放进线程池执行；SQLAlchemy 同步引擎配合线程池足够单机使用，后续要做 SSE 流式再局部改成异步/生成器。
 9. **可观测性内建而非外挂**：请求 ID、访问日志、异常兜底、模型指标、数据库回滚都落在现有模块边界上，不引入额外依赖；结构化字段用 `extra` 约定而非字符串拼接，开发期 `text` 可读、容器内 `json` 可采集。
+10. **多用户登录隔离**：密码只存 scrypt 哈希，登录令牌库内只存 SHA-256；浏览器用 HttpOnly Cookie，API 客户端可用 Bearer；会话与每用户 Key 都按 `user_id` 隔离，越权统一 404；旧库 `sessions` 自动补 `user_id` 列（历史数据不可见）。
+11. **每用户 Key 服务端隔离**：Key 存 `data/users/<user_id>.json`（0600）而非浏览器/数据库，避免共享电脑互相窃取；请求头 Key 仍保留给 API 客户端临时覆盖，ContextVar + 浅拷贝 Agent 保证并发安全，全局模板始终使用 env/默认配置。
+12. **鉴权放在依赖而非中间件**：`CurrentUser = Annotated[dict, Depends(auth.get_current_user)]` 按路由声明，健康检查/登录/注册保持公开；FastAPI 自动生成文档，也避免 B008 lint 问题。
 
 ---
 
@@ -482,22 +568,28 @@ async function onAnswer(text) {
 ### 7.2 新增/修改数据表字段
 
 1. 改 `backend/models.py`；
-2. 如果是新字段，`store.py` 对应的 `_xxx_dict()` 与写入函数补上；
-3. 本地执行 `uv run python scripts/init_db.py`（仅 `create_all`，不会给已有表加列；字段变更开发期可直接删库/删表重建，长期建议引入 Alembic）；
+2. 如果是新字段，`store.py` 对应的 `_xxx_dict()` 与写入函数补上（涉及会话时记得带 `user_id` 过滤）；
+3. 本地执行 `uv run python scripts/init_db.py`（仅 `create_all` + 已知旧库 `user_id` 迁移，不会给已有表加其它列；字段变更开发期可直接删库/删表重建，长期建议引入 Alembic）；
 4. 更新 `docs/architecture.md` 数据模型与 `tests/test_store.py`。
 
 ### 7.3 新增接口
 
 1. `schemas.py` 定义请求体；
-2. `agent.py` 写业务方法（抛 `AgentError` 带状态码）；
-3. `main.py` 加路由 + `_run(...)` 包装；
-4. `tests/test_api.py` 补接口测试，`frontend/src/api.js` 补方法；
+2. `agent.py` 写业务方法（抛 `AgentError` 带状态码；涉及会话必须校验 `user_id` 归属）；
+3. `main.py` 加路由（默认声明 `user: CurrentUser` 依赖，除公开接口外）+ `_run(...)` 包装，并把 `user_id=user["id"]` 传给 `_run` 以便日志记录；
+4. `tests/test_api.py` / `tests/test_auth.py` 补接口与鉴权测试，`frontend/src/api.js` 补方法；
 5. 更新 `docs/api.md`。
 
 ### 7.4 改提示词 / 评分规则
 
 - 提示词模板都在 `prompts.py`；评分维度常量 `DIMENSIONS` 同时驱动前端维度条与报告聚合，增删维度需注意旧数据。
 - 调整 Mock 行为改 `agent.py` 的 `_mock_*` 方法，并补 `tests/test_agent.py` 断言。
+
+### 7.5 新增登录认证方式 / 权限控制
+
+- 认证方式集中在 `auth.py`（Cookie/Bearer 提取、令牌解析）；新增认证头或第三方登录只需扩展 `extract_token` / `resolve_user`。
+- 路由鉴权用 `CurrentUser` 依赖；新增需登录接口直接声明该类型即可，未登录自动 401。
+- 资源归属校验放在 `agent._require_session` 与 `store` 的 `user_id` 条件上，不要只在路由层做判断。
 
 ### 7.5 改造成流式输出（SSE）
 
@@ -512,11 +604,11 @@ async function onAnswer(text) {
 
 **推荐阅读顺序**
 
-1. `backend/agent.py` 的 `answer()`（全部业务流）
-2. `backend/main.py` + `schemas.py`（如何暴露成接口）
-3. `backend/models.py` → `db.py` → `store.py`（数据怎么落 MySQL）
-4. `backend/prompts.py` → `llm.py`（模型怎么问、怎么解析）
-5. `frontend/src/App.vue` → `ChatPanel.vue` → 其他组件
+1. `backend/agent.py` 的 `answer()`（全部业务流，注意每个方法都带 `user_id` 归属校验）
+2. `backend/main.py` + `auth.py` + `security.py`（登录态、鉴权依赖、路由如何暴露）
+3. `backend/models.py` → `db.py` → `store.py`（数据怎么落 MySQL、按用户隔离）
+4. `backend/prompts.py` → `llm.py`、`config.py`（模型怎么问、怎么解析、Key 怎么隔离）
+5. `frontend/src/App.vue` → `LoginView.vue` → `ChatPanel.vue` → 其他组件
 6. `backend/logging_config.py` 与 `main.py` 的访问日志中间件（排查链路怎么串起来）
 7. `tests/` 与 `scripts/smoke_test.py`，对照跑一遍
 
@@ -553,8 +645,15 @@ $env:LOG_LEVEL="DEBUG"; $env:LOG_FORMAT="json"; uv run uvicorn backend.main:app 
 |---|---|
 | 启动报「无法连接 MySQL」 | 容器是否 healthy、`.env` 的 `DATABASE_URL` 端口/库名/账号是否正确、3307 是否被占用；日志「无法连接 MySQL」记录已脱敏的连接串与原始错误 |
 | 页面提示无法连接后端 | 后端 8100 是否启动、Vite 代理目标 `VITE_API_TARGET` 是否指向正确端口 |
-| 真实模型模式总是 502 | 先按前端响应头 `X-Request-ID` 查日志中的「大模型调用失败」（含 `model` / `latency_ms` / 错误原因）；再核对 `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` 与网络余额，可临时 `LLM_MODE=mock` 验证流程 |
+| 登录后刷新又回到登录页 | Cookie 是否被禁用/被代理丢弃（确保前后端同源或走 Vite 代理）；HTTPS 部署时 `COOKIE_SECURE` 是否为 `true`（HTTP 下为 `true` 会导致 Cookie 不发送） |
+| 访问他人会话返回 404 | 设计如此：会话按 `user_id` 隔离，他人会话与不存在统一 404；用两个浏览器 / 无痕窗口分别登录两个账号验证 |
+| 旧库升级后历史会话消失 | `sessions` 旧数据 `user_id` 为 NULL，迁移后不属于任何用户；日志会有「执行兼容迁移」告警，如需保留可手工 UPDATE 归属到指定用户 |
+| 真实模型模式总是 502 | 先按前端响应头 `X-Request-ID` 查日志中的「大模型调用失败」（含 `model` / `latency_ms` / 错误原因）；再核对当前账号的「我的 Key」或 `.env` 的 `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` 与网络余额 |
 | 模型输出解析失败 | 查 WARNING「模型返回内容不是合法 JSON / JSON 无法解析」，`preview` 字段是模型输出的前 120 字符 |
+| 「我的 Key」保存后仍显示 Mock 或其他账号的模型 | 确认弹窗保存成功且当前登录账号对应；`GET /api/llm/config` 查看 `source` 是否为 `runtime`、`persisted` 是否为 `true`；日志搜「已应用自定义模型配置」并核对 `user_id` |
+| 清除「我的 Key」后回到 Mock / 环境变量模型 | 正常行为：清除当前账号配置后回退 `.env` / 环境变量默认配置；如需彻底 Mock，清空 `LLM_API_KEY` 并设 `LLM_MODE=mock` |
+| 我的 Key 重启后失效 | 确认 `LLM_CONFIG_DIR` 是否为空串、`data/users/` 是否有写权限、启动日志是否有「用户模型配置文件无法读取」告警；容器部署检查 `app-data` 卷是否挂载到 `/app/data` |
+| 提示需要登录（401） | 会话已过期（7 天）或已登出；重新登录即可；API 客户端可用 `Authorization: Bearer`，令牌从登录响应 `Set-Cookie` 获取 |
 | 报告内容带有「本地规则兜底」说明 | 搜日志 WARNING「报告生成失败，已使用本地规则兜底」与对应 502/模型错误，确认是模型侧问题 |
 | 没有生成 `logs/app.log` | 是否设置了 `LOG_FILE=`（空串关闭文件日志）、进程对 `logs/` 是否有写权限（无权限会降级为仅控制台并打 WARNING）；`delay=True` 下首次真正写日志才创建文件 |
 | pytest 失败提示库不存在 | 先 `docker compose up -d mysql`；自备 MySQL 需按 README 建 `interview_coach_test` 并授权 |

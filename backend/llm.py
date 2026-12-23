@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from . import config
 
@@ -146,9 +146,9 @@ class LLMClient:
         return parse_json(self.chat(messages, temperature=temperature, max_tokens=max_tokens))
 
 
-def build_llm() -> LLMClient:
-    """根据配置构造客户端。LLM_MODE=mock 可强制使用 Mock 模式。"""
-    settings = config.llm_settings()
+def build_llm(user_id: Optional[str] = None) -> LLMClient:
+    """按当前请求上下文与用户（可选）配置构造客户端。LLM_MODE=mock 可强制 Mock。"""
+    settings = config.llm_settings(user_id)
     return LLMClient(
         api_key=str(settings["api_key"]),
         base_url=str(settings["base_url"]),

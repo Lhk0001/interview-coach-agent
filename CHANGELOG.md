@@ -2,6 +2,46 @@
 
 本项目遵循语义化版本（SemVer）与 Keep a Changelog 格式。
 
+## [0.6.0] - 2026-12-23
+
+### Added
+
+- **多用户账号与登录体系**：新增 `users`、`auth_tokens` 两张表；`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me`
+- 密码使用 `scrypt` 加盐哈希（`backend/security.py`，仅标准库）；登录令牌 `secrets.token_urlsafe(32)`，数据库只存 `SHA-256` 哈希，7 天过期、登出即撤销
+- 浏览器使用 `HttpOnly` + `SameSite=Lax` Cookie（`ic_session`，`COOKIE_SECURE` 可开启 Secure）；API 客户端支持 `Authorization: Bearer`
+- **数据按用户隔离**：`sessions` 增加 `user_id`（外键 + 索引）；会话列表/详情/回答/提示/跳过/结束/删除全部按当前登录用户过滤，越权统一返回 404；`presets` 与 `/api/llm/config` 均需登录
+- **自定义 Key 按账号隔离**：`/api/llm/config` 读写当前登录用户自己的配置，保存到 `data/users/<user_id>.json`（原子写入、权限 0600、启动/首次读取懒加载、重启保留）；`LLM_CONFIG_FILE` 调整为目录配置 `LLM_CONFIG_DIR`
+- 新增前端 `LoginView.vue`（登录/注册切换）与侧栏用户栏（头像、用户名、退出）；`App.vue` 启动检查登录态、401 统一清理状态回登录页；`api.js` 增加认证接口与 401 事件
+- 全局 Agent 模板始终使用 env/默认配置初始化；业务请求按 `get_request_agent(user_id)` 浅拷贝并绑定当前用户/请求头的专属 LLM 客户端，避免跨用户 Key 污染
+- **旧库兼容迁移**：`db._migrate_schema()` 在启动时检测旧版 `sessions` 缺少 `user_id` 并自动补列/索引/外键（历史会话对所有用户不可见）
+- 测试：新增 `tests/test_auth.py`（未登录 401、注册/登录/登出、Cookie 属性、Bearer、过期令牌、密码哈希、重复注册、多用户会话隔离）；更新全部既有测试适配登录态与 `user_id`；`tests/test_llm_config.py` 增加每用户 Key 隔离与持久化测试
+- 文档：README 新增「账号与登录隔离」与三种模型配置方式；`docs/api.md` 新增认证接口、错误码 401、按用户隔离说明；`docs/architecture.md` 重写认证隔离与数据模型章节；`docs/code-walkthrough.md` 新增 2.8 认证模块与越权排查
+
+### Changed
+
+- `agent.py` 所有对外方法增加 `user_id` 参数并校验会话归属；业务日志增加 `user_id` 字段
+- `store.py` 会话 CRUD 全部接收 `user_id` 过滤；新增用户与登录令牌 CRUD
+- `scripts/smoke_test.py` 改为先注册登录（CookieJar 保持会话）再走完整面试流程
+- Docker 镜像与 compose 默认 `LLM_CONFIG_DIR=/app/data/users`、`COOKIE_SECURE=false`，`app-data` 卷持久化每用户配置
+- 移除浏览器 `localStorage` 保存 Key 的前端实现（`llmConfig.js`），统一改为登录账号隔离的服务端保存
+
+## [0.5.0] - 2026-12-23
+
+### Added
+
+- **多用户自定义 API Key**：页面侧栏「我的 Key」弹窗填写 Key / Base URL / 模型（内置 DeepSeek / 通义千问 / OpenAI / 本地 Ollama 预设），每个用户配置仅保存在自己浏览器 `localStorage`，通过 `X-LLM-API-Key` / `X-LLM-Base-URL` / `X-LLM-Model` 请求头随每次请求发送，后端按请求隔离生效，多人互不影响
+- 请求级 Key 隔离：`backend/config.py` 用 `ContextVar` 保存请求级配置（优先级：`request` > `runtime` > `env` > `mock`），中间件写入并在 `finally` 重置；路由通过 `get_request_agent()` 浅拷贝全局 Agent 并绑定请求专属 LLM 客户端；`/api/health` 返回请求生效模式（`source` 支持 `request` / `runtime` / `env` / `mock`）
+- 服务端默认配置接口（管理员/单机）：`GET /api/llm/config`（当前请求脱敏配置）、`POST /api/llm/config`（校验后保存到内存 + 原子写入 `data/llm_config.json`，权限 0600）、`DELETE /api/llm/config`（删除本地文件并回退默认）；启动时 `load_runtime_llm_config()` 自动恢复，支持 `LLM_CONFIG_FILE` 环境变量（空串关闭持久化）；`data/` 加入 `.gitignore` / `.dockerignore`；Docker 默认 `/app/data/llm_config.json` 并新增 `app-data` 卷
+- 前端新增 `llmConfig.js`（`localStorage` 读写 + 请求头构造 + Key 脱敏）与 `LlmSettingsModal.vue`（服务商预设联动、Key 显示/隐藏、当前来源与脱敏 Key 展示、清除我的 Key）；`api.js` 统一为每次请求附加 LLM 请求头并兼容 FastAPI 422 数组型错误详情
+- 测试：新增 `tests/test_llm_config.py`（请求级 Key 优先级/隔离/非法值忽略、请求专属 Agent、服务端自定义配置、持久化与重新加载、损坏文件告警、脱敏、日志不含明文 Key、接口校验）
+- 文档：README 更新多用户自定义 Key 与服务器默认 Key 配置方式；`docs/api.md` 新增请求级请求头与模型配置接口说明；`docs/architecture.md` 更新运行时配置流程；`docs/code-walkthrough.md` 更新 2.7 自定义 API Key 链路
+
+### Changed
+
+- 页面「我的 Key」不再写入服务器配置，避免多人共享互相覆盖；服务端默认 Key 仍支持持久化（重启保留）；所有渠道均不写数据库、不返回明文、不写入日志明文（仅记录 `api_key_masked`）
+- `GET /api/health` 的 `mode` / `model` / `source` 改为反映当前请求生效配置（带请求头时体现用户自己的 Key）
+- 日志降噪名单补充 `httpx2` / `httpcore2`（新版 openai 依赖），防止 DEBUG 级别泄露请求头
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

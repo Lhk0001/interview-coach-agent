@@ -19,13 +19,48 @@ class Base(DeclarativeBase):
     """所有 ORM 模型的基类。"""
 
 
+class UserModel(Base):
+    """用户账号：密码仅存 scrypt 哈希，不存明文。"""
+
+    __tablename__ = "users"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class AuthTokenModel(Base):
+    """登录令牌：只存 token 的 SHA-256 哈希，支持过期与登出撤销。"""
+
+    __tablename__ = "auth_tokens"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
 class SessionModel(Base):
-    """面试会话：配置、状态与进度。"""
+    """面试会话：归属用户、配置、状态与进度。"""
 
     __tablename__ = "sessions"
     __table_args__ = MYSQL_TABLE_ARGS
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     job_role: Mapped[str] = mapped_column(String(64), nullable=False)
     level: Mapped[str] = mapped_column(String(16), nullable=False)

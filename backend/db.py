@@ -5,7 +5,7 @@ import logging
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
@@ -97,13 +97,50 @@ def ensure_database() -> bool:
         engine.dispose()
 
 
+def _migrate_schema(engine: Engine) -> None:
+    """兼容旧库：sessions 表缺少 user_id 时补充列/索引/外键（历史会话保持不可见）。"""
+    inspector = inspect(engine)
+    if "sessions" not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns("sessions")}
+    if "user_id" in columns:
+        return
+    logger.warning(
+        "检测到旧版 sessions 表缺少 user_id，执行兼容迁移（历史会话将对所有用户不可见）"
+    )
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE sessions ADD COLUMN user_id VARCHAR(32) NULL"))
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE INDEX ix_sessions_user_id ON sessions (user_id)"))
+    except Exception as exc:
+        logger.warning(
+            "创建 sessions.user_id 索引失败",
+            extra={"error": f"{type(exc).__name__}: {exc}"},
+        )
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE sessions ADD CONSTRAINT fk_sessions_user_id "
+                    "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+                )
+            )
+    except Exception as exc:
+        logger.warning(
+            "创建 sessions.user_id 外键失败",
+            extra={"error": f"{type(exc).__name__}: {exc}"},
+        )
+
+
 def init_db(*, drop_all: bool = False) -> None:
-    """建表（可选先删除重建）。连接失败时抛出带中文提示的 RuntimeError。"""
+    """建表（可选先删除重建），并对旧库做兼容迁移。连接失败抛 RuntimeError。"""
     engine = get_engine()
     try:
         if drop_all:
             Base.metadata.drop_all(bind=engine)
         Base.metadata.create_all(bind=engine)
+        _migrate_schema(engine)
     except OperationalError as exc:
         logger.error(
             "无法连接 MySQL",

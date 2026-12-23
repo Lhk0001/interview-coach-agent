@@ -20,20 +20,84 @@ DEFAULT_TEST_DATABASE_URL = (
 )
 
 
+def _clean_tables() -> None:
+    """清空所有业务表（子表在前），比每用例 drop_all/create_all 快很多。"""
+    from sqlalchemy import delete
+
+    from backend import db
+    from backend.models import (
+        AuthTokenModel,
+        EvaluationModel,
+        MessageModel,
+        ReportModel,
+        SessionModel,
+        UserModel,
+    )
+
+    with db.session_scope() as session:
+        for model in (
+            ReportModel,
+            EvaluationModel,
+            MessageModel,
+            SessionModel,
+            AuthTokenModel,
+            UserModel,
+        ):
+            session.execute(delete(model))
+
+
 @pytest.fixture(autouse=True)
 def isolated_env(monkeypatch):
-    """每个用例：切到测试库 → 尝试建库 → 删表重建 → Mock 模式 → 关闭文件日志。"""
+    """每个用例：切到测试库 → 确保表结构 → 清空业务表 → Mock 模式 → 关闭文件日志与配置持久化。"""
     monkeypatch.setenv("DATABASE_URL", os.getenv("TEST_DATABASE_URL") or DEFAULT_TEST_DATABASE_URL)
     monkeypatch.setenv("LLM_MODE", "mock")
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.setenv("LOG_LEVEL", "INFO")
     monkeypatch.setenv("LOG_FORMAT", "text")
     monkeypatch.setenv("LOG_FILE", "")
+    monkeypatch.setenv("LLM_CONFIG_DIR", "")
 
-    from backend import db
+    from backend import config, db
 
+    config.reset_runtime_llm_cache()
     db.reset_engine()
     db.ensure_database()
-    db.init_db(drop_all=True)
+    db.init_db(drop_all=False)
+    _clean_tables()
     yield
+    config.reset_runtime_llm_cache()
     db.reset_engine()
+
+
+_DEFAULT_PASSWORD_HASH: str | None = None
+
+
+@pytest.fixture()
+def default_user():
+    """测试用默认账号（直接写库，避免每个接口测试都注册；密码哈希复用）。"""
+    global _DEFAULT_PASSWORD_HASH
+    from backend import security, store
+
+    username = "tester"
+    password = "test-pass-123"
+    if _DEFAULT_PASSWORD_HASH is None:
+        _DEFAULT_PASSWORD_HASH = security.hash_password(password)
+    user = store.create_user(username, _DEFAULT_PASSWORD_HASH)
+    return {"user": user, "username": username, "password": password}
+
+
+@pytest.fixture()
+def auth_client(default_user, monkeypatch):
+    """已登录的 TestClient（使用 Cookie 会话）。"""
+    from fastapi.testclient import TestClient
+
+    from backend import main
+
+    monkeypatch.setattr(main, "_agent", None)
+    with TestClient(main.app) as client:
+        res = client.post(
+            "/api/auth/login",
+            json={"username": default_user["username"], "password": default_user["password"]},
+        )
+        assert res.status_code == 200, res.text
+        yield client

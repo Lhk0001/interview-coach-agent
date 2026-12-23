@@ -11,15 +11,39 @@ async function request(url, options = {}) {
   }
   if (!response.ok) {
     const detail = data && data.detail
-    const message = typeof detail === 'string' ? detail : `请求失败（${response.status}）`
-    throw new Error(message)
+    let message = `请求失败（${response.status}）`
+    if (typeof detail === 'string') {
+      message = detail
+    } else if (Array.isArray(detail) && detail.length) {
+      message = detail.map((item) => item.msg || '').filter(Boolean).join('；') || message
+    }
+    const error = new Error(message)
+    error.status = response.status
+    if (
+      response.status === 401 &&
+      !url.startsWith('/api/auth/') &&
+      typeof window !== 'undefined'
+    ) {
+      window.dispatchEvent(new Event('auth:unauthorized'))
+    }
+    throw error
   }
   return data
 }
 
 export const api = {
   health: () => request('/api/health'),
+  me: () => request('/api/auth/me'),
+  register: (payload) =>
+    request('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
+  login: (payload) =>
+    request('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
+  logout: () => request('/api/auth/logout', { method: 'POST' }),
   presets: () => request('/api/presets'),
+  llmConfig: () => request('/api/llm/config'),
+  setLlmConfig: (payload) =>
+    request('/api/llm/config', { method: 'POST', body: JSON.stringify(payload) }),
+  clearLlmConfig: () => request('/api/llm/config', { method: 'DELETE' }),
   listSessions: () => request('/api/sessions'),
   getSession: (id) => request(`/api/sessions/${id}`),
   createSession: (payload) =>

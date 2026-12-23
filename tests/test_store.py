@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from backend import store
+from backend import security, store
 
 SESSION_PAYLOAD = {
     "job_role": "AI应用开发工程师",
@@ -11,26 +11,48 @@ SESSION_PAYLOAD = {
 }
 
 
+def _create_user(username: str = "store_user") -> str:
+    return store.create_user(username, security.hash_password("pass-123456"))["id"]
+
+
 def test_session_crud():
     store.init_db()
-    session = store.create_session(SESSION_PAYLOAD)
+    user_id = _create_user()
+    session = store.create_session(SESSION_PAYLOAD, user_id)
     assert session["id"] and session["status"] == "created"
     assert session["title"] == "AI应用开发工程师 · 综合面"
 
-    updated = store.update_session(session["id"], status="ongoing", current_index=1)
+    updated = store.update_session(session["id"], user_id, status="ongoing", current_index=1)
     assert updated["status"] == "ongoing" and updated["current_index"] == 1
 
-    sessions = store.list_sessions()
+    sessions = store.list_sessions(user_id)
     assert [item["id"] for item in sessions] == [session["id"]]
 
-    assert store.delete_session(session["id"]) is True
-    assert store.get_session(session["id"]) is None
-    assert store.delete_session(session["id"]) is False
+    assert store.delete_session(session["id"], user_id) is True
+    assert store.get_session(session["id"], user_id) is None
+    assert store.delete_session(session["id"], user_id) is False
+
+
+def test_sessions_are_isolated_by_user():
+    store.init_db()
+    alice = _create_user("alice_store")
+    bob = _create_user("bob_store")
+    session = store.create_session(SESSION_PAYLOAD, alice)
+    sid = session["id"]
+
+    assert store.get_session(sid, alice) is not None
+    assert store.get_session(sid, bob) is None
+    assert store.get_session_detail(sid, bob) is None
+    assert store.list_sessions(bob) == []
+    assert store.update_session(sid, bob, status="finished") is None
+    assert store.delete_session(sid, bob) is False
+    assert store.get_session(sid, alice)["status"] == "created"
 
 
 def test_evaluation_upsert_by_question():
     store.init_db()
-    sid = store.create_session(SESSION_PAYLOAD)["id"]
+    user_id = _create_user()
+    sid = store.create_session(SESSION_PAYLOAD, user_id)["id"]
     first = store.save_evaluation(
         sid,
         1,
@@ -72,17 +94,18 @@ def test_evaluation_upsert_by_question():
 
 def test_delete_session_cascades_related_rows():
     store.init_db()
-    sid = store.create_session(SESSION_PAYLOAD)["id"]
+    user_id = _create_user()
+    sid = store.create_session(SESSION_PAYLOAD, user_id)["id"]
     store.add_message(sid, "interviewer", "q", "question", 1)
     store.save_evaluation(sid, 1, 1, "q", "a", {"score": 70, "dimensions": {}, "verdict": "pass"})
     store.save_report(sid, {"overall_score": 70, "summary": "s"})
 
-    detail = store.get_session_detail(sid)
+    detail = store.get_session_detail(sid, user_id)
     assert detail["report"]["overall_score"] == 70
     assert len(detail["messages"]) == 1
 
-    assert store.delete_session(sid) is True
+    assert store.delete_session(sid, user_id) is True
     assert store.list_messages(sid) == []
     assert store.list_evaluations(sid) == []
     assert store.get_report(sid) is None
-    assert store.get_session_detail(sid) is None
+    assert store.get_session_detail(sid, user_id) is None

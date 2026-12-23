@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 import pytest
-from fastapi.testclient import TestClient
-
-from backend import main
 
 LONG_ANSWER = (
     "在项目中，我负责检索链路优化：首先用 BGE-M3 替换原有向量模型，使召回率从 72% 提升到 89%；"
@@ -13,17 +10,15 @@ LONG_ANSWER = (
 
 
 @pytest.fixture()
-def client(isolated_env, monkeypatch):
-    monkeypatch.setattr(main, "_agent", None)
-    with TestClient(main.app) as test_client:
-        yield test_client
+def client(auth_client):
+    return auth_client
 
 
 def test_health_and_presets(client):
     health = client.get("/api/health").json()
     assert health["status"] == "ok"
     assert health["mode"] == "mock"
-    assert health["version"] == "0.4.0"
+    assert health["version"] == "0.6.0"
 
     presets = client.get("/api/presets").json()
     assert presets["roles"]

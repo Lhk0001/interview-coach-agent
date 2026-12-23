@@ -63,12 +63,13 @@ class InterviewAgent:
 
     # ============================ 对外能力 ============================
 
-    def create_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        session = store.create_session(payload)
+    def create_session(self, payload: Dict[str, Any], user_id: str) -> Dict[str, Any]:
+        session = store.create_session(payload, user_id)
         sid = session["id"]
         logger.info(
             "创建面试会话",
             extra={
+                "user_id": user_id,
                 "session_id": sid,
                 "job_role": session["job_role"],
                 "level": session["level"],
@@ -93,24 +94,24 @@ class InterviewAgent:
                 if not question:
                     raise LLMError("模型未返回第一道面试题")
         except LLMError as exc:
-            store.delete_session(sid)
+            store.delete_session(sid, user_id)
             logger.error(
                 "生成开场失败，已回滚会话",
-                extra={"session_id": sid, "error": str(exc)},
+                extra={"user_id": user_id, "session_id": sid, "error": str(exc)},
             )
             raise AgentError(f"生成开场失败：{exc}", 502) from exc
 
         store.add_message(sid, "interviewer", opening, "opening", 0)
         store.add_message(sid, "interviewer", question, "question", 1)
-        store.update_session(sid, status="ongoing", current_index=1, followup_count=0)
+        store.update_session(sid, user_id, status="ongoing", current_index=1, followup_count=0)
         logger.info(
             "会话已开始",
-            extra={"session_id": sid, "current_index": 1, "followup_count": 0},
+            extra={"user_id": user_id, "session_id": sid, "current_index": 1, "followup_count": 0},
         )
-        return self._detail_or_error(sid)
+        return self._detail_or_error(sid, user_id)
 
-    def answer(self, session_id: str, content: str) -> Dict[str, Any]:
-        session = self._require_session(session_id)
+    def answer(self, session_id: str, content: str, user_id: str) -> Dict[str, Any]:
+        session = self._require_session(session_id, user_id)
         if session["status"] == "finished":
             raise AgentError("本次面试已结束，请查看报告或重新开始一场。")
         if session["status"] != "ongoing":
@@ -164,21 +165,22 @@ class InterviewAgent:
             store.add_message(
                 session_id, "interviewer", evaluation["followup_question"], "followup", q_index
             )
-            store.update_session(session_id, followup_count=followups_used + 1)
+            store.update_session(session_id, user_id, followup_count=followups_used + 1)
             action = "followup"
         elif q_index >= int(session["max_questions"]):
-            self._finish(session_id)
+            self._finish(session_id, user_id)
             action = "finished"
         else:
             next_index = q_index + 1
-            question = self._generate_question(session_id, next_index)
+            question = self._generate_question(session_id, next_index, user_id)
             store.add_message(session_id, "interviewer", question, "question", next_index)
-            store.update_session(session_id, current_index=next_index, followup_count=0)
+            store.update_session(session_id, user_id, current_index=next_index, followup_count=0)
             action = "next"
 
         logger.info(
             "回答已处理",
             extra={
+                "user_id": user_id,
                 "session_id": session_id,
                 "question_index": q_index,
                 "score": evaluation["score"],
@@ -191,11 +193,11 @@ class InterviewAgent:
         return {
             "evaluation": record,
             "action": action,
-            "detail": self._detail_or_error(session_id),
+            "detail": self._detail_or_error(session_id, user_id),
         }
 
-    def hint(self, session_id: str) -> Dict[str, Any]:
-        session = self._require_session(session_id)
+    def hint(self, session_id: str, user_id: str) -> Dict[str, Any]:
+        session = self._require_session(session_id, user_id)
         if session["status"] != "ongoing":
             raise AgentError("当前没有正在进行的题目。")
         q_index = int(session["current_index"])
@@ -220,60 +222,70 @@ class InterviewAgent:
         logger.info(
             "已生成答题提示",
             extra={
+                "user_id": user_id,
                 "session_id": session_id,
                 "question_index": q_index,
                 "llm_mode": "mock" if self.llm.mock else "api",
             },
         )
-        return {"hint": msg["content"], "detail": self._detail_or_error(session_id)}
+        return {"hint": msg["content"], "detail": self._detail_or_error(session_id, user_id)}
 
-    def skip_question(self, session_id: str) -> Dict[str, Any]:
-        session = self._require_session(session_id)
+    def skip_question(self, session_id: str, user_id: str) -> Dict[str, Any]:
+        session = self._require_session(session_id, user_id)
         if session["status"] != "ongoing":
             raise AgentError("当前没有可以跳过的题目。")
         q_index = int(session["current_index"])
         store.add_message(session_id, "system", f"已跳过第 {q_index} 题", "skip", q_index)
         if q_index >= int(session["max_questions"]):
-            self._finish(session_id)
+            self._finish(session_id, user_id)
             action = "finished"
         else:
             next_index = q_index + 1
-            question = self._generate_question(session_id, next_index)
+            question = self._generate_question(session_id, next_index, user_id)
             store.add_message(session_id, "interviewer", question, "question", next_index)
-            store.update_session(session_id, current_index=next_index, followup_count=0)
+            store.update_session(session_id, user_id, current_index=next_index, followup_count=0)
             action = "next"
         logger.info(
             "已跳过当前题目",
-            extra={"session_id": session_id, "question_index": q_index, "action": action},
+            extra={
+                "user_id": user_id,
+                "session_id": session_id,
+                "question_index": q_index,
+                "action": action,
+            },
         )
-        return {"action": action, "detail": self._detail_or_error(session_id)}
+        return {"action": action, "detail": self._detail_or_error(session_id, user_id)}
 
-    def finish(self, session_id: str) -> Dict[str, Any]:
-        session = self._require_session(session_id)
+    def finish(self, session_id: str, user_id: str) -> Dict[str, Any]:
+        session = self._require_session(session_id, user_id)
         if session["status"] == "finished" and store.get_report(session_id):
-            logger.info("会话已结束，直接返回已有报告", extra={"session_id": session_id})
-            return {"detail": self._detail_or_error(session_id)}
+            logger.info(
+                "会话已结束，直接返回已有报告",
+                extra={"user_id": user_id, "session_id": session_id},
+            )
+            return {"detail": self._detail_or_error(session_id, user_id)}
         if session["status"] == "created":
             raise AgentError("面试尚未开始，无法生成报告。")
-        logger.info("提前结束面试", extra={"session_id": session_id})
-        self._finish(session_id)
-        return {"detail": self._detail_or_error(session_id)}
+        logger.info("提前结束面试", extra={"user_id": user_id, "session_id": session_id})
+        self._finish(session_id, user_id)
+        return {"detail": self._detail_or_error(session_id, user_id)}
 
-    def get_detail(self, session_id: str) -> Dict[str, Any]:
-        return self._detail_or_error(session_id)
+    def get_detail(self, session_id: str, user_id: str) -> Dict[str, Any]:
+        return self._detail_or_error(session_id, user_id)
 
     # ============================ 内部工具 ============================
 
-    def _require_session(self, session_id: str) -> Dict[str, Any]:
-        session = store.get_session(session_id)
+    def _require_session(self, session_id: str, user_id: str) -> Dict[str, Any]:
+        session = store.get_session(session_id, user_id)
         if not session:
-            raise AgentError("会话不存在或已被删除。", 404)
+            # 他人会话与不存在统一返回 404，避免泄露他人会话是否存在
+            raise AgentError("会话不存在或无权访问。", 404)
         return session
 
-    def _detail_or_error(self, session_id: str) -> Dict[str, Any]:
-        detail = store.get_session_detail(session_id)
+    def _detail_or_error(self, session_id: str, user_id: str) -> Dict[str, Any]:
+        detail = store.get_session_detail(session_id, user_id)
         if not detail:
-            raise AgentError("会话不存在或已被删除。", 404)
+            raise AgentError("会话不存在或无权访问。", 404)
         return detail
 
     def _question_block(self, session_id: str, q_index: int) -> List[Dict[str, Any]]:
@@ -311,8 +323,8 @@ class InterviewAgent:
                 lines.append(f"{who}：{msg['content']}")
         return "\n".join(lines)[-limit:]
 
-    def _generate_question(self, session_id: str, next_index: int) -> str:
-        session = self._require_session(session_id)
+    def _generate_question(self, session_id: str, next_index: int, user_id: str) -> str:
+        session = self._require_session(session_id, user_id)
         if self.llm.mock:
             return self._mock_question(session, next_index)
         evals = store.list_evaluations(session_id)
@@ -439,8 +451,8 @@ class InterviewAgent:
 
     # ============================ 报告逻辑 ============================
 
-    def _finish(self, session_id: str) -> None:
-        session = self._require_session(session_id)
+    def _finish(self, session_id: str, user_id: str) -> None:
+        session = self._require_session(session_id, user_id)
         evals = store.list_evaluations(session_id)
         dims = self._aggregate_dimensions(evals)
         overall = (
@@ -469,14 +481,15 @@ class InterviewAgent:
                 source = "fallback"
                 logger.warning(
                     "报告生成失败，已使用本地规则兜底",
-                    extra={"session_id": session_id, "error": str(exc)},
+                    extra={"user_id": user_id, "session_id": session_id, "error": str(exc)},
                     exc_info=True,
                 )
         store.save_report(session_id, report)
-        store.update_session(session_id, status="finished")
+        store.update_session(session_id, user_id, status="finished")
         logger.info(
             "复盘报告已生成",
             extra={
+                "user_id": user_id,
                 "session_id": session_id,
                 "overall_score": report["overall_score"],
                 "evaluations": len(evals),

@@ -1,11 +1,15 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api } from './api'
+import LoginView from './components/LoginView.vue'
 import SessionForm from './components/SessionForm.vue'
 import SessionList from './components/SessionList.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import ReportDrawer from './components/ReportDrawer.vue'
+import LlmSettingsModal from './components/LlmSettingsModal.vue'
 
+const authReady = ref(false)
+const user = ref(null)
 const health = ref(null)
 const presets = ref(null)
 const sessions = ref([])
@@ -14,6 +18,9 @@ const draft = ref('')
 const busy = ref('')
 const error = ref('')
 const showReport = ref(false)
+const showLlmSettings = ref(false)
+const llmConfig = ref(null)
+const llmBusy = ref(false)
 
 let errorTimer = null
 function showError(message) {
@@ -47,9 +54,11 @@ const busyText = computed(() => BUSY_TEXT[busy.value] || '处理中…')
 
 const modeText = computed(() => {
   if (!health.value) return '连接后端中…'
-  return health.value.mode === 'mock'
-    ? 'Mock 演示模式 · 无需 API Key'
-    : `已接入模型 · ${health.value.model}`
+  if (health.value.mode === 'mock') return 'Mock 演示模式 · 无需 API Key'
+  let suffix = ''
+  if (health.value.source === 'runtime') suffix = ' · 我的 Key'
+  else if (health.value.source === 'request') suffix = ' · 请求级 Key'
+  return `已接入模型 · ${health.value.model}${suffix}`
 })
 
 async function refreshSessions() {
@@ -176,20 +185,125 @@ function onRestart() {
   error.value = ''
 }
 
-onMounted(async () => {
+function resetState() {
+  user.value = null
+  presets.value = null
+  sessions.value = []
+  detail.value = null
+  draft.value = ''
+  showReport.value = false
+  showLlmSettings.value = false
+  llmConfig.value = null
+  error.value = ''
+}
+
+function applyLlmInfo(info) {
+  llmConfig.value = info
+  if (health.value) {
+    health.value = { ...health.value, mode: info.mode, model: info.model, source: info.source }
+  }
+}
+
+async function loadWorkspace() {
   try {
     const [healthData, presetsData] = await Promise.all([api.health(), api.presets()])
     health.value = healthData
     presets.value = presetsData
+    await refreshSessions()
   } catch (e) {
-    showError('无法连接后端服务，请确认后端已启动（默认 http://127.0.0.1:8100）')
+    if (e.status !== 401) {
+      showError('无法连接后端服务，请确认后端已启动（默认 http://127.0.0.1:8100）')
+    }
   }
-  refreshSessions()
+}
+
+async function onAuthed(currentUser) {
+  user.value = currentUser
+  authReady.value = true
+  error.value = ''
+  await loadWorkspace()
+}
+
+async function onLogout() {
+  try {
+    await api.logout()
+  } catch (e) {
+    // 即使登出请求失败也清理本地页面状态
+  }
+  resetState()
+  health.value = null
+}
+
+function onUnauthorized() {
+  resetState()
+  health.value = null
+}
+
+async function onOpenLlmSettings() {
+  if (busy.value) return
+  error.value = ''
+  try {
+    llmConfig.value = await api.llmConfig()
+    showLlmSettings.value = true
+  } catch (e) {
+    if (e.status !== 401) showError(e.message)
+  }
+}
+
+async function onSaveLlm(payload) {
+  if (llmBusy.value) return
+  llmBusy.value = true
+  error.value = ''
+  try {
+    const info = await api.setLlmConfig(payload)
+    applyLlmInfo(info)
+    showLlmSettings.value = false
+    if (!info.persisted) {
+      showError('自定义 Key 已在本次运行生效，但未能写入本地配置文件，重启后会失效')
+    }
+  } catch (e) {
+    if (e.status !== 401) showError(e.message)
+  } finally {
+    llmBusy.value = false
+  }
+}
+
+async function onClearLlm() {
+  if (llmBusy.value) return
+  if (!window.confirm('确定清除当前账号保存的 API Key 并恢复默认配置吗？')) return
+  llmBusy.value = true
+  error.value = ''
+  try {
+    applyLlmInfo(await api.clearLlmConfig())
+    showLlmSettings.value = false
+  } catch (e) {
+    if (e.status !== 401) showError(e.message)
+  } finally {
+    llmBusy.value = false
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('auth:unauthorized', onUnauthorized)
+  try {
+    const data = await api.me()
+    user.value = data.user
+    await loadWorkspace()
+  } catch (e) {
+    user.value = null
+  } finally {
+    authReady.value = true
+  }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('auth:unauthorized', onUnauthorized)
 })
 </script>
 
 <template>
-  <div class="app-shell">
+  <LoginView v-if="authReady && !user" @authed="onAuthed" />
+  <div v-else-if="user" class="app-shell">
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-logo">面</div>
@@ -199,8 +313,27 @@ onMounted(async () => {
         </div>
       </div>
 
-      <div class="mode-badge" :class="health?.mode || 'pending'">
-        <span class="mode-dot"></span>{{ modeText }}
+      <div class="user-bar">
+        <div class="user-avatar">{{ user.username.slice(0, 1).toUpperCase() }}</div>
+        <div class="user-meta">
+          <strong>{{ user.username }}</strong>
+          <span>已登录 · 数据独立隔离</span>
+        </div>
+        <button type="button" class="logout-btn" :disabled="!!busy" @click="onLogout">退出</button>
+      </div>
+
+      <div class="mode-row">
+        <div class="mode-badge" :class="health?.mode || 'pending'">
+          <span class="mode-dot"></span>{{ modeText }}
+        </div>
+        <button
+          type="button"
+          class="mode-settings-btn"
+          :disabled="!health || !!busy"
+          @click="onOpenLlmSettings"
+        >
+          我的 Key
+        </button>
       </div>
 
       <SessionForm v-if="presets" :presets="presets" :busy="busy === 'create'" @create="onCreate" />
@@ -316,5 +449,20 @@ onMounted(async () => {
       @close="showReport = false"
       @restart="onRestart"
     />
+
+    <LlmSettingsModal
+      v-if="showLlmSettings && llmConfig"
+      :info="llmConfig"
+      :busy="llmBusy"
+      @save="onSaveLlm"
+      @clear="onClearLlm"
+      @close="showLlmSettings = false"
+    />
+  </div>
+  <div v-else class="boot-screen">
+    <div class="boot-card">
+      <div class="brand-logo">面</div>
+      <p>正在检查登录状态…</p>
+    </div>
   </div>
 </template>

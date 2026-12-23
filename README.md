@@ -9,12 +9,14 @@
 
 ## 功能特性（简单版）
 
+- **多用户账号与登录隔离**：注册 / 登录 / 退出（scrypt 加盐密码哈希 + HttpOnly Cookie 会话，支持 Bearer 令牌）；每个账号的面试记录、评估、报告与自定义 API Key 完全隔离，互不可见、互不可改
 - **面试配置**：8 个岗位预设 + 自定义岗位、级别、面试类型（技术面 / 行为面 / 综合面 / 压力面）、难度、题目数量（3~10），可选填简历与 JD
 - **追问式面试**：每题最多 2 次针对性追问，回答充分则进入下一题
 - **逐题评估**：0~100 分 + 五维度评分 + 亮点 / 不足 / 参考回答要点
 - **复盘报告**：综合得分、维度均分、核心优势、主要短板、改进建议、逐题回顾
 - **辅助能力**：答题提示、跳过本题、提前结束、历史会话查看与删除
 - **双模式**：配置 Key 走真实模型；无 Key 自动 Mock，不消耗额度
+- **多用户自定义 API Key**：登录后在页面点击「我的 Key」填写 Key、Base URL 与模型（内置 DeepSeek / 通义千问 / OpenAI / 本地 Ollama 预设），配置按账号隔离保存到 `data/users/<用户ID>.json`（权限 0600，重启后仍生效），保存后立即生效；也支持 API 客户端通过请求头临时指定 Key，或使用 `.env` 作为服务器默认配置
 - **容错**：JSON 解析兜底、分数裁剪、追问次数二次校验、评估失败回滚消息、报告生成失败本地兜底
 - **日志与可观测性**：集中式日志配置、每条日志带请求 ID（`X-Request-ID`）、访问日志（状态码/耗时/会话 ID）、模型调用耗时与 token 统计、结构化 JSON 输出、按大小轮转的文件日志（不记录提示词正文与 API Key）
 
@@ -25,6 +27,7 @@
 | 运行环境与依赖 | uv（`pyproject.toml` + `uv.lock`，依赖分 runtime / dev 组）|
 | 后端 | Python 3.11 · FastAPI · Uvicorn · Pydantic v2 |
 | 数据库 | MySQL 8.0（InnoDB / utf8mb4）· SQLAlchemy 2.0 ORM · PyMySQL |
+| 认证与隔离 | Python 标准库 scrypt 密码哈希 · 随机令牌（库内仅存 SHA-256）· HttpOnly Cookie / Bearer · 按用户 ID 过滤的数据隔离 |
 | 大模型 | OpenAI 兼容接口（DeepSeek / 通义千问 / OpenAI / 本地 Ollama） |
 | 前端 | Vue 3（`<script setup>`）· Vite 5 · 原生 CSS |
 | 测试与质量 | pytest · ruff · 端到端冒烟脚本 · GitHub Actions（uv + MySQL service） |
@@ -36,22 +39,24 @@
 ```
 interview-coach-agent/
 ├── backend/                    # FastAPI 后端
-│   ├── main.py                 # 路由 / 校验 / 错误映射 / 静态托管
-│   ├── agent.py                # InterviewAgent 状态机编排
+│   ├── main.py                 # 路由 / 鉴权依赖 / 请求级 Key 中间件 / 错误映射 / 静态托管
+│   ├── auth.py                 # 登录令牌签发与撤销、HttpOnly Cookie、当前用户依赖
+│   ├── security.py             # scrypt 密码哈希校验、随机令牌与哈希
+│   ├── agent.py                # InterviewAgent 状态机编排（所有操作按 user_id 校验归属）
 │   ├── prompts.py              # 人设、提示词模板、预设、Mock 题库
 │   ├── llm.py                  # OpenAI 兼容封装 + JSON 解析
-│   ├── store.py                # 数据读写：会话 / 消息 / 评估 / 报告
-│   ├── db.py                   # SQLAlchemy 引擎、事务、建库建表
-│   ├── models.py               # ORM 模型（4 张 MySQL 表）
-│   ├── config.py               # 集中配置（路径 / 端口 / 数据库 / LLM / 日志）
+│   ├── store.py                # 数据读写：用户 / 登录令牌 / 会话 / 消息 / 评估 / 报告（按用户隔离）
+│   ├── db.py                   # SQLAlchemy 引擎、事务、建库建表与旧库兼容迁移
+│   ├── models.py               # ORM 模型（users / auth_tokens / sessions / messages / evaluations / reports）
+│   ├── config.py               # 集中配置（路径 / 端口 / 数据库 / LLM / 每用户自定义 Key / 日志）
 │   ├── logging_config.py       # 日志系统：JSON/文本格式、请求 ID、轮转文件
 │   └── schemas.py              # 请求体模型
 ├── frontend/                   # Vue 3 + Vite 前端
 │   ├── src/
-│   │   ├── App.vue             # 页面布局与状态
-│   │   ├── api.js              # 接口封装
+│   │   ├── App.vue             # 登录态、页面布局与状态
+│   │   ├── api.js              # 接口封装与 401 统一处理
 │   │   ├── style.css           # 全局样式
-│   │   └── components/         # SessionForm / SessionList / ChatPanel / EvalCard / ReportDrawer
+│   │   └── components/         # LoginView / SessionForm / SessionList / ChatPanel / EvalCard / ReportDrawer / LlmSettingsModal
 │   ├── vite.config.js
 │   └── package.json
 ├── tests/                      # pytest：单元 / 流程 / 接口测试（MySQL 测试库）
@@ -116,6 +121,7 @@ npm run dev
 ```
 
 - 访问 <http://localhost:5173>，接口文档 <http://127.0.0.1:8100/docs>
+- 首次访问先注册账号（用户名 2~32 位，密码至少 6 位），登录后每个账号的面试记录与 Key 相互隔离
 - 后端端口可用环境变量 `APP_PORT` 覆盖；Vite 代理目标可用 `VITE_API_TARGET` 覆盖
 - 也可以 `cd frontend && npm run build`，构建产物由后端直接托管，访问 <http://127.0.0.1:8100>
 
@@ -148,7 +154,37 @@ docker compose up -d --build
 
 `docker-compose.yml` 包含两个服务：`mysql`（MySQL 8.0，数据持久化到命名卷 `mysql-data`，初始化脚本自动建 `interview_coach` 与测试库）和 `app`（多阶段构建：Node 构建前端 → Python 镜像内通过 `uv sync --frozen --no-dev` 安装运行依赖 → 托管前端产物，等待 mysql 健康后启动）。
 
+## 账号与登录隔离
+
+- **注册 / 登录**：页面首次访问进入登录页，可切换「登录 / 注册」；后端接口 `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me`。
+- **凭证安全**：密码使用 `scrypt` 加盐哈希（`backend/security.py`），数据库不存明文；登录令牌随机生成，服务端只存 `SHA-256` 哈希（`auth_tokens` 表），有效期 7 天，登出即撤销。
+- **会话保持**：浏览器使用 `HttpOnly` + `SameSite=Lax` Cookie（`ic_session`），生产 HTTPS 部署可设置 `COOKIE_SECURE=true`；API 客户端也可用 `Authorization: Bearer <token>`（令牌可从登录响应的 `Set-Cookie` 获取）。
+- **数据隔离**：`sessions` 增加 `user_id`；列表、详情、回答、提示、跳过、结束、删除全部按 `user_id` 过滤，访问他人会话统一返回 404；每个用户的 Key 配置文件也按用户 ID 独立存放。
+- **兼容旧库**：已有旧版数据库启动时会自动为 `sessions` 表补充 `user_id` 列（历史会话无归属，迁移后对所有用户不可见），新表结构通过 `create_all` 自动创建。
+
 ## 接入真实大模型
+
+有三种方式，优先级：请求头（API 客户端）> 登录用户自定义配置 > 环境变量 / `.env`。
+
+**方式一：页面「我的 Key」（推荐，按账号隔离）**
+
+登录后点击侧栏状态徽章旁的「我的 Key」，选择服务商预设（DeepSeek / 通义千问 / OpenAI / 本地 Ollama）或自定义，填入 API Key、Base URL 与模型名称，保存后立即生效，无需重启后端；徽章会显示「已接入模型 · 模型名 · 我的 Key」。点击弹窗中的「清除我的 Key」可恢复默认配置。
+
+- Key 保存在服务端 `data/users/<用户ID>.json`（`0600` 权限，`LLM_CONFIG_DIR` 可改目录，空串则仅存内存），重启后仍生效；按账号隔离，A 用户看不到也改不了 B 用户的配置。
+- 不写数据库、不返回明文、不写日志明文（接口与日志只展示脱敏 Key `sk-****abcd`）；A 用户清除自己的 Key 不影响 B 用户。
+- 服务端运行时不会把用户 Key 写进全局 Agent 模板：每次请求按当前登录用户配置浅拷贝并绑定专属 LLM 客户端。
+
+**方式二：API 客户端请求头临时指定**
+
+不落盘、仅当次请求生效，支持多用户并发：
+
+| 请求头 | 说明 |
+|---|---|
+| `X-LLM-API-Key` | 用户的 API Key（为空/占位符/长度不足 8 时忽略） |
+| `X-LLM-Base-URL` | 可选，OpenAI 兼容接口地址 |
+| `X-LLM-Model` | 可选，模型名称 |
+
+**方式三：`.env` / 环境变量（服务器默认配置）**
 
 ```powershell
 copy .env.example .env
@@ -163,11 +199,13 @@ LLM_BASE_URL=https://api.deepseek.com/v1
 LLM_MODEL=deepseek-chat
 ```
 
-重启后端即可，页面左上角会从「Mock 演示模式」变为「已接入模型 · deepseek-chat」。
+重启后端即可；未单独配置 Key 的用户会使用该默认配置（未配置任何 Key 时为 Mock 模式）。
 
 - 任意 OpenAI 兼容接口均可：通义千问 `https://dashscope.aliyuncs.com/compatible-mode/v1`、OpenAI `https://api.openai.com/v1`、本地 Ollama 等
-- `LLM_MODE=mock` 强制 Mock，不消耗额度
+- `LLM_MODE=mock` 强制 Mock，不消耗额度（登录用户或请求头显式指定的 Key 优先级更高）
 - `.env` 已在 `.gitignore` 中，**不要提交 API Key 或数据库密码**
+
+详见 [API 文档](docs/api.md)。
 
 ## 依赖管理（uv）
 
@@ -215,6 +253,8 @@ cd frontend; npm run build
 | `LOG_FORMAT` | `text` | `text` 本地可读；`json` 单行 JSON（容器/日志采集推荐） |
 | `LOG_FILE` | `logs/app.log` | 日志文件路径（按大小轮转）；设为空串关闭文件输出 |
 | `LOG_MAX_BYTES` / `LOG_BACKUP_COUNT` | `10485760` / `5` | 单文件轮转阈值与保留份数 |
+| `LLM_CONFIG_DIR` | `data/users` | 每用户自定义 Key 的存储目录（`<user_id>.json`，0600）；设为空串则仅存内存（Docker 中默认 `/app/data/users`） |
+| `COOKIE_SECURE` | `false` | 登录 Cookie 是否仅通过 HTTPS 发送；生产 HTTPS 部署请设为 `true` |
 
 ## 日志与可观测性
 

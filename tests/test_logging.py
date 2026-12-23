@@ -5,9 +5,8 @@ import logging
 import sys
 
 import pytest
-from fastapi.testclient import TestClient
 
-from backend import config, main
+from backend import config, security, store
 from backend.agent import InterviewAgent
 from backend.llm import LLMClient, LLMError, parse_json
 from backend.logging_config import (
@@ -37,10 +36,8 @@ def _record(level: int = logging.INFO, message: str = "hello", **extra) -> loggi
 
 
 @pytest.fixture()
-def client(monkeypatch):
-    monkeypatch.setattr(main, "_agent", None)
-    with TestClient(main.app) as test_client:
-        yield test_client
+def client(auth_client):
+    return auth_client
 
 
 # ------------------------------ 格式化 ------------------------------
@@ -146,9 +143,8 @@ def test_setup_logging_is_idempotent(monkeypatch):
     setup_logging()
     assert len([h for h in root.handlers if getattr(h, "_app_handler", False)]) == 1
     assert logging.getLogger("uvicorn.access").disabled is True
-    assert logging.getLogger("httpx").level == logging.WARNING
-    assert logging.getLogger("httpcore").level == logging.WARNING
-    assert logging.getLogger("openai").level == logging.WARNING
+    for name in ("httpx", "httpx2", "httpcore", "httpcore2", "openai"):
+        assert logging.getLogger(name).level == logging.WARNING
 
 
 def test_file_logging_writes_json(tmp_path, monkeypatch):
@@ -311,10 +307,10 @@ def test_business_error_logged_with_operation_and_status(client, caplog):
 
 
 def test_unhandled_exception_returns_500_json_and_logs_stack(client, monkeypatch, caplog):
-    def _boom() -> None:
+    def _boom(*args, **kwargs):
         raise RuntimeError("db exploded")
 
-    monkeypatch.setattr(main, "get_agent", _boom)
+    monkeypatch.setattr(config, "llm_public_settings", _boom)
     with caplog.at_level(logging.ERROR):
         res = client.get("/api/health")
     assert res.status_code == 500
@@ -335,6 +331,7 @@ class _FailingLLM:
 
 
 def test_report_fallback_is_logged(monkeypatch, caplog):
+    user_id = store.create_user("log_user", security.hash_password("pass-123456"))["id"]
     agent = InterviewAgent()
     sid = agent.create_session(
         {
@@ -343,17 +340,19 @@ def test_report_fallback_is_logged(monkeypatch, caplog):
             "interview_type": "综合面",
             "difficulty": "中等",
             "max_questions": 3,
-        }
+        },
+        user_id,
     )["session"]["id"]
-    agent.answer(sid, LONG_ANSWER)
+    agent.answer(sid, LONG_ANSWER, user_id)
     agent.llm = _FailingLLM()
 
     with caplog.at_level(logging.WARNING):
-        res = agent.finish(sid)
+        res = agent.finish(sid, user_id)
     assert "本地规则兜底" in res["detail"]["report"]["summary"]
     records = [
         r for r in caplog.records if r.name == "backend.agent" and "本地规则兜底" in r.message
     ]
     assert records
     assert records[-1].session_id == sid
+    assert records[-1].user_id == user_id
     assert records[-1].levelno == logging.WARNING

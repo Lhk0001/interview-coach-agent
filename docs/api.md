@@ -9,12 +9,22 @@
 - 每个响应都带 `X-Request-ID` 头；请求未带或格式非法时由服务端生成 16 位十六进制 ID，格式合法（`[A-Za-z0-9._-]{1,64}`）时沿用客户端传入值。
 - 该 ID 会写入服务端每条日志，排查问题时可对照响应头在 `logs/app.log` 中检索。
 
+## 认证与多用户隔离
+
+除 `GET /api/health` 以及 `/api/auth/register`、`/api/auth/login` 外，所有接口都需要登录：
+
+- 浏览器端通过登录响应写入的 `HttpOnly` Cookie `ic_session` 自动携带（`SameSite=Lax`，有效期 7 天，登出即撤销）。
+- API 客户端可携带 `Authorization: Bearer <token>`；令牌可从登录/注册响应的 `Set-Cookie` 中获取。
+- 未登录或令牌失效返回 `401 {"detail": "请先登录"}`。
+- 所有会话接口按当前用户隔离：列表只返回自己的会话，访问 / 操作他人会话统一返回 `404`（不泄露是否存在）。
+
 ## 错误约定
 
 | 状态码 | 含义 |
 |---|---|
-| 400 | 业务/状态错误（岗位为空、回答为空、面试已结束等） |
-| 404 | 会话不存在或已删除 |
+| 400 | 业务/状态错误（岗位为空、回答为空、面试已结束、用户名/密码不合法、自定义 Key/Base URL 非法等） |
+| 401 | 未登录、令牌过期/失效、登录用户名或密码错误 |
+| 404 | 会话不存在、无权访问或已删除 |
 | 422 | 请求体校验失败（如 `max_questions` 超出 3~10、`content` 为空） |
 | 500 | 服务内部未捕获异常（已记录堆栈日志） |
 | 502 | 大模型调用失败 |
@@ -23,18 +33,25 @@
 
 ## 接口列表
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/health` | 健康检查与运行模式 |
-| GET | `/api/presets` | 面试配置预设与评估维度 |
-| POST | `/api/sessions` | 创建面试并生成开场白与第一题 |
-| GET | `/api/sessions` | 历史会话列表（按更新时间倒序） |
-| GET | `/api/sessions/{id}` | 会话详情 |
-| DELETE | `/api/sessions/{id}` | 删除会话（级联删除消息/评估/报告） |
-| POST | `/api/sessions/{id}/answer` | 提交回答，返回评估与下一步动作 |
-| POST | `/api/sessions/{id}/hint` | 获取当前题答题提示 |
-| POST | `/api/sessions/{id}/skip` | 跳过当前题 |
-| POST | `/api/sessions/{id}/finish` | 提前结束并生成复盘报告 |
+| 方法 | 路径 | 说明 | 需登录 |
+|---|---|---|---|
+| GET | `/api/health` | 健康检查与运行模式（登录后反映当前用户配置） | 否 |
+| POST | `/api/auth/register` | 注册并自动登录（写入 HttpOnly Cookie） | 否 |
+| POST | `/api/auth/login` | 登录（写入 HttpOnly Cookie） | 否 |
+| POST | `/api/auth/logout` | 登出（撤销当前令牌并清除 Cookie） | 否 |
+| GET | `/api/auth/me` | 当前登录用户信息 | 是 |
+| GET | `/api/presets` | 面试配置预设与评估维度 | 是 |
+| GET | `/api/llm/config` | 查看当前用户的模型配置（Key 脱敏） | 是 |
+| POST | `/api/llm/config` | 保存当前用户的自定义 API Key / Base URL / 模型（立即生效） | 是 |
+| DELETE | `/api/llm/config` | 清除当前用户的自定义配置，恢复默认配置 | 是 |
+| POST | `/api/sessions` | 创建面试并生成开场白与第一题 | 是 |
+| GET | `/api/sessions` | 当前用户的历史会话列表（按更新时间倒序） | 是 |
+| GET | `/api/sessions/{id}` | 会话详情（仅本人会话） | 是 |
+| DELETE | `/api/sessions/{id}` | 删除会话（级联删除消息/评估/报告，仅本人会话） | 是 |
+| POST | `/api/sessions/{id}/answer` | 提交回答，返回评估与下一步动作（仅本人会话） | 是 |
+| POST | `/api/sessions/{id}/hint` | 获取当前题答题提示（仅本人会话） | 是 |
+| POST | `/api/sessions/{id}/skip` | 跳过当前题（仅本人会话） | 是 |
+| POST | `/api/sessions/{id}/finish` | 提前结束并生成复盘报告（仅本人会话） | 是 |
 
 ## 示例
 
@@ -45,11 +62,104 @@
   "status": "ok",
   "mode": "mock",
   "model": "mock-interviewer",
-  "version": "0.4.0"
+  "source": "mock",
+  "version": "0.6.0"
 }
 ```
 
-`mode` 为 `mock`（未配置 Key 或 `LLM_MODE=mock`）或 `api`（已接入真实模型）。
+`mode` 为 `mock`（未配置 Key 或 `LLM_MODE=mock`）或 `api`（已接入真实模型）；`source` 为配置来源：`request`（请求头临时指定）/ `runtime`（当前登录用户自定义）/ `env`（环境变量或 `.env`）/ `mock`。未登录调用时为服务器默认配置；登录后（Cookie 或 Bearer）返回当前用户生效配置。
+
+### 请求级自定义模型配置（API 客户端临时指定）
+
+每次请求可自带以下请求头，后端按请求（ContextVar）隔离使用，不落盘、不写日志、不影响其他请求，优先级最高：
+
+| 请求头 | 必填 | 说明 |
+|---|---|---|
+| `X-LLM-API-Key` | 是 | 用户的 API Key；为空/占位符/长度不足 8 时忽略并回退 |
+| `X-LLM-Base-URL` | 否 | OpenAI 兼容接口地址；非法或缺失时使用环境变量 / 默认地址 |
+| `X-LLM-Model` | 否 | 模型名称；缺失时使用环境变量 / 默认模型 |
+
+- 优先级：请求头（`request`）> 当前登录用户自定义（`runtime`）> 环境变量 / `.env`（`env`）> Mock（`mock`）。
+- 携带请求头的响应示例（`GET /api/health`）：`{"status":"ok","mode":"api","model":"my-model","source":"request","version":"0.6.0"}`。
+- `GET /api/llm/config` 带请求头时返回该请求的生效配置（Key 仍只返回脱敏值，`persisted=false`）。
+
+### 登录用户自定义模型配置（推荐）
+
+每个登录用户在页面「我的 Key」保存自己的配置，按账号隔离保存到 `data/users/<user_id>.json`（权限 `0600`，目录可用 `LLM_CONFIG_DIR` 修改，空串则仅内存），重启后自动恢复。
+
+#### GET `/api/llm/config`
+
+返回当前登录用户生效的配置（如带请求头则以请求头为准），Key 永远不返回明文：
+
+```json
+{
+  "mode": "mock",
+  "model": "mock-interviewer",
+  "base_url": "https://api.deepseek.com/v1",
+  "source": "mock",
+  "has_api_key": false,
+  "api_key_masked": "",
+  "persisted": false
+}
+```
+
+`persisted` 表示当前配置是否会在重启后保留：`source=runtime` 且本地用户配置文件存在时为 `true`；`source=env` 时为 `true`；`request` / `mock` 时为 `false`。
+
+#### POST `/api/llm/config`
+
+请求体（`base_url` / `model` 可省略，默认沿用当前值或默认值；当前用户已有配置时 `api_key` 可留空表示沿用原 Key）：
+
+```json
+{
+  "api_key": "sk-YourRealKey",
+  "base_url": "https://api.deepseek.com/v1",
+  "model": "deepseek-chat"
+}
+```
+
+返回更新后的配置（同 GET），保存后立即生效、无需重启；`source` 变为 `runtime`，`health.mode` 变为 `api`。配置会原子写入 `data/users/<user_id>.json`，若写入失败仍本次运行生效，但返回 `persisted=false`。
+
+校验规则（失败返回 `400`）：
+- 当前用户未配置运行时 Key 且 `api_key` 为空；
+- `api_key` 为占位符（`sk-xxx…` / `your-…`）或长度不足 8；
+- `base_url` 不以 `http://` / `https://` 开头。
+
+安全说明：自定义 Key 按用户隔离，不写入数据库、不返回明文、不写入日志明文（日志只记录 `api_key_masked` 与 `user_id`）；用户配置文件目录在 `.gitignore` / `.dockerignore` 中，Docker 部署通过 `app-data` 卷持久化。
+
+#### DELETE `/api/llm/config`
+
+清除当前登录用户的自定义配置并恢复默认设置（其他用户不受影响），返回恢复后的配置（同 GET）。
+
+### 认证接口
+
+#### POST `/api/auth/register`
+
+```json
+{
+  "username": "alice",
+  "password": "alice-pass-123"
+}
+```
+
+返回 `201`，设置 `HttpOnly` Cookie，响应体：
+
+```json
+{"user": {"id": "…", "username": "alice", "created_at": "2026-12-23 20:00:00"}}
+```
+
+校验（失败 `400`）：用户名 2~32 位（中文、字母、数字或 `_ . -`）、密码 6~72 位、用户名不可重复。
+
+#### POST `/api/auth/login`
+
+请求体同注册；成功返回 `200` + `{"user": {...}}` 并写入 Cookie；用户名或密码错误返回 `401 {"detail": "用户名或密码错误"}`。
+
+#### POST `/api/auth/logout`
+
+撤销当前令牌并清除 Cookie，返回 `{"ok": true}`。
+
+#### GET `/api/auth/me`
+
+返回当前登录用户 `{"user": {...}}`；未登录返回 `401`。
 
 ### GET /api/presets
 

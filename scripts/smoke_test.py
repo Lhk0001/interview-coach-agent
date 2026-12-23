@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import os
 import subprocess
@@ -12,11 +13,14 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PORT = int(os.getenv("SMOKE_PORT", "8010"))
 BASE = f"http://127.0.0.1:{PORT}"
+COOKIE_JAR = http.cookiejar.CookieJar()
+OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(COOKIE_JAR))
 
 LONG_ANSWER_1 = (
     "在项目中，我负责检索链路优化：首先用 BGE-M3 替换原有向量模型，使召回率从 72% 提升到 89%；"
@@ -39,7 +43,7 @@ def call(method: str, path: str, payload=None):
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with OPENER.open(req, timeout=30) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode("utf-8"))
@@ -88,7 +92,18 @@ def main() -> int:
         assert wait_ready(), "后端启动超时"
         status, health = call("GET", "/api/health")
         assert status == 200 and health["mode"] == "mock", health
-        print("[1/8] 健康检查通过：", health)
+        print("[0/8] 健康检查通过：", health)
+
+        username = f"smoke_{uuid.uuid4().hex[:8]}"
+        status, reg = call(
+            "POST",
+            "/api/auth/register",
+            {"username": username, "password": "smoke-pass-123"},
+        )
+        assert status == 201 and reg["user"]["username"] == username, reg
+        status, me = call("GET", "/api/auth/me")
+        assert status == 200 and me["user"]["username"] == username, me
+        print("[1/8] 注册并登录（Cookie 会话）通过：", username)
 
         status, presets = call("GET", "/api/presets")
         assert status == 200 and len(presets["roles"]) >= 5 and presets["dimensions"], presets
