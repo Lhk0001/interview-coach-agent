@@ -178,6 +178,17 @@ docker compose -f docker-compose.prod.yml exec app tail -n 50 /app/logs/app.log
 
 日志已对 API Key 脱敏、不记录提示词与回答正文；`X-Request-ID` 贯穿每条日志便于排查。
 
+**日志清理 / 容量上限（默认都会自动清理，无需手工删）**：
+
+| 日志 | 存放位置 | 上限 | 清理方式 |
+|---|---|---|---|
+| 应用文件日志 | `app-logs` 卷 `/app/logs/app.log` | 10MB × 6 个文件（1 个当前 + 5 个轮转备份，约 60MB） | 按大小自动轮转，超出删除最旧文件；`LOG_MAX_BYTES` / `LOG_BACKUP_COUNT` 可调 |
+| 容器标准输出（`docker compose logs`） | Docker json-file | 单容器 10MB × 3 个文件（约 30MB） | 由编排中 `logging.options.max-size/max-file` 控制，超出自动轮转清理 |
+| 定时数据库备份（若按 8.4 配置） | `/opt/backups/db_*.sql` | 保留 7 天 | crontab 中 `find ... -mtime +7 -delete` 自动清理 |
+| 接入云日志服务（可选） | 腾讯云 CLS | 由 CLS 保留策略决定 | 在 CLS 控制台设置保留天数 |
+
+> 若不用编排里的 `logging` 限制，也可以全局配置 `/etc/docker/daemon.json` 的 `log-opts`（`max-size` / `max-file`）；两种方式生效其一即可。
+
 ### 8.2 更新升级
 
 ```bash
