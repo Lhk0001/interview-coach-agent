@@ -42,36 +42,49 @@ trap 'rm -f "$PKG"' EXIT
 git archive --format=tar.gz --prefix=interview-coach-agent/ -o "$PKG" HEAD
 
 echo "==> 上传到 ${SSH_USER}@${SERVER}:/tmp/update.tar.gz"
+ssh "${SSH_USER}@${SERVER}" "rm -f /tmp/update.tar.gz"
 scp -q "$PKG" "${SSH_USER}@${SERVER}:/tmp/update.tar.gz"
 
 echo "==> 远端解压替换并重建（保留 .env 与数据卷）"
 ssh "${SSH_USER}@${SERVER}" "APP_DIR='${APP_DIR}' COMPOSE_FILE='${COMPOSE_FILE}' bash -s" <<'REMOTE'
 set -euo pipefail
 
-rm -rf /tmp/interview-coach-agent /tmp/update-extract
-mkdir -p /tmp/update-extract
-tar xzf /tmp/update.tar.gz -C /tmp/update-extract
-NEW_DIR=/tmp/update-extract/interview-coach-agent
+# 当前用户无 docker 权限（未加入 docker 组）时自动改用免密 sudo
+SUDO=""
+if ! docker info >/dev/null 2>&1; then
+  if sudo -n true >/dev/null 2>&1; then
+    SUDO="sudo -n"
+  else
+    echo "✗ 当前用户无 docker 权限，且 sudo 需要密码；请把用户加入 docker 组或配置免密 sudo" >&2
+    exit 1
+  fi
+fi
 
 if [ ! -f "$APP_DIR/.env" ]; then
   echo "✗ 服务器上缺少 $APP_DIR/.env，请先按 docs/deployment.md 配置" >&2
   exit 1
 fi
+
+$SUDO rm -rf /tmp/interview-coach-agent /tmp/update-extract
+$SUDO mkdir -p /tmp/update-extract
+$SUDO tar xzf /tmp/update.tar.gz -C /tmp/update-extract
+NEW_DIR=/tmp/update-extract/interview-coach-agent
+
 # 把现有 .env 带进新目录（新目录里只有 .env.production.example 模板）
-cp "$APP_DIR/.env" "$NEW_DIR/.env"
-chmod 600 "$NEW_DIR/.env"
+$SUDO cp "$APP_DIR/.env" "$NEW_DIR/.env"
+$SUDO chmod 600 "$NEW_DIR/.env"
 
 if [ -d "$APP_DIR" ]; then
-  rm -rf /tmp/interview-coach-agent.old
-  mv "$APP_DIR" /tmp/interview-coach-agent.old
+  $SUDO rm -rf /tmp/interview-coach-agent.old
+  $SUDO mv "$APP_DIR" /tmp/interview-coach-agent.old
 fi
-mv "$NEW_DIR" "$APP_DIR"
-rm -rf /tmp/update-extract /tmp/update.tar.gz
+$SUDO mv "$NEW_DIR" "$APP_DIR"
+$SUDO rm -rf /tmp/update-extract /tmp/update.tar.gz
 
 cd "$APP_DIR"
-docker compose -f "$COMPOSE_FILE" up -d --build
-docker image prune -f >/dev/null
-docker compose -f "$COMPOSE_FILE" ps
+$SUDO docker compose -f "$COMPOSE_FILE" up -d --build
+$SUDO docker image prune -f >/dev/null
+$SUDO docker compose -f "$COMPOSE_FILE" ps
 REMOTE
 
 if [ "${SKIP_HEALTH:-0}" != "1" ]; then

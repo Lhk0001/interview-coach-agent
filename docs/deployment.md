@@ -211,7 +211,7 @@ bash scripts/deploy-prod.sh
 # SERVER=1.2.3.4 HEALTH_URL=https://interview.example.com/api/health bash scripts/deploy-prod.sh
 ```
 
-脚本行为：工作区有未提交改动会拒绝执行（只发布 `HEAD`）→ `git archive` 打包 → `scp` 上传 → 服务器把旧目录移到 `/tmp/interview-coach-agent.old` 作备份 → 保留原 `.env` → `docker compose -f docker-compose.prod.yml up -d --build` → 轮询 `HEALTH_URL` 直到返回 ok。回滚时在服务器执行 `rm -rf /opt/interview-coach && mv /tmp/interview-coach-agent.old /opt/interview-coach && cd /opt/interview-coach && docker compose -f docker-compose.prod.yml up -d --build`。
+脚本行为：工作区有未提交改动会拒绝执行（只发布 `HEAD`）→ `git archive` 打包 → `scp` 上传 → 服务器把旧目录移到 `/tmp/interview-coach-agent.old` 作备份 → 保留原 `.env` → `docker compose -f docker-compose.prod.yml up -d --build` → 轮询 `HEALTH_URL` 直到返回 ok。若登录账号（默认 `ubuntu`）没有 docker 权限但支持免密 `sudo -n`，脚本会自动改用 `sudo` 执行远端步骤。回滚时在服务器执行 `sudo rm -rf /opt/interview-coach && sudo mv /tmp/interview-coach-agent.old /opt/interview-coach && cd /opt/interview-coach && sudo docker compose -f docker-compose.prod.yml up -d --build`。
 
 **方式 B：服务器上 `git pull`（服务器能直连代码仓库时）**
 
