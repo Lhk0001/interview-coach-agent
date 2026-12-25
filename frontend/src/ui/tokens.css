@@ -1,0 +1,68 @@
+/* ==========================================================================
+   设计变量（Design Tokens）· 面试陪练前端组件库
+   暖色系「朱砂 / 琥珀工作台」：暖杏桌面 + 暖白记录纸 + 深棕墨 + 朱砂橙主色
+   组件与页面只通过这里的变量取色、圆角、阴影、字体与缓动；
+   新增组件时先查变量，没有合适的再补，不要在组件里写死色值。
+   ========================================================================== */
+
+:root {
+  /* 桌面与纸面（暖白 / 杏纸） */
+  --desk: #efe6d8;
+  --rail: #fbf5eb;
+  --sheet: #fffdf8;
+  --sheet-2: #faf3e9;
+
+  /* 墨色（深棕墨） */
+  --ink: #2a1c11;
+  --ink-2: #4e3a29;
+  --muted: #86705a;
+  --faint: #b09c86;
+
+  /* 表格线（暖棕） */
+  --rule: #e7d8c5;
+  --rule-strong: #d4c0a8;
+
+  /* 朱砂橙（唯一主色） */
+  --pen: #c2410c;
+  --pen-strong: #9a3412;
+  --pen-wash: #fdf0e4;
+  --pen-line: #f1d0b3;
+
+  /* 判定色 */
+  --pass: #3f7d4e;
+  --pass-wash: #eef5ec;
+  --pass-line: rgba(63, 125, 78, 0.32);
+  --warn: #a35a08;
+  --warn-wash: #fbf1db;
+  --warn-line: rgba(163, 90, 8, 0.32);
+  --fail: #b0352a;
+  --fail-wash: #fbeae6;
+  --fail-line: rgba(176, 53, 42, 0.32);
+
+  /* 朱砂（仅印章与危险） */
+  --seal: #b93a1c;
+  --seal-fill: #8f3418;
+
+  /* 托盘（分段控件、选中态底色） */
+  --tray: #f3e9da;
+
+  /* 聚焦光圈 */
+  --focus-ring: 0 0 0 3px rgba(194, 65, 12, 0.16);
+
+  --radius-sm: 4px;
+  --radius: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+
+  --shadow-sheet: 0 1px 0 rgba(42, 28, 17, 0.04), 0 14px 34px -22px rgba(42, 28, 17, 0.3);
+  --shadow-pop: 0 24px 64px -24px rgba(42, 28, 17, 0.4);
+  --shadow-menu: 0 12px 30px -14px rgba(42, 28, 17, 0.4), 0 2px 6px -2px rgba(42, 28, 17, 0.12);
+  --shadow-raised: 0 1px 0 rgba(42, 28, 17, 0.04), 0 1px 3px rgba(42, 28, 17, 0.18);
+
+  --font-sans: 'Noto Sans SC', 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei', system-ui,
+    -apple-system, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, 'Liberation Mono',
+    monospace;
+
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}

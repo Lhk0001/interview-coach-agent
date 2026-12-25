@@ -1,6 +1,7 @@
 <script setup>
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { closeDialog, dialog } from '../ui'
+import { closeDialog, dialog } from '../ui/feedback'
+import { AppButton } from '../ui'
 
 const formEl = ref(null)
 const firstFieldEl = ref(null)
@@ -122,14 +123,14 @@ function onKeydown(event) {
           </div>
 
           <footer class="dialog-foot">
-            <button type="button" class="btn btn-ghost" @click="cancel">{{ dialog.cancelText }}</button>
-            <button
+            <AppButton variant="ghost" @click="cancel">{{ dialog.cancelText }}</AppButton>
+            <AppButton
               type="submit"
-              class="btn dialog-confirm"
-              :class="dialog.tone === 'danger' ? 'btn-danger' : 'btn-primary'"
+              class="dialog-confirm"
+              :variant="dialog.tone === 'danger' ? 'danger' : 'primary'"
             >
               {{ dialog.confirmText }}
-            </button>
+            </AppButton>
           </footer>
         </form>
       </div>

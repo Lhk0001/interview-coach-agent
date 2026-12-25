@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import { AppButton } from '../ui'
 
 const props = defineProps({
   report: { type: Object, required: true },
@@ -140,16 +141,17 @@ function barClass(value) {
       </div>
 
       <footer class="drawer-foot">
-        <a
-          class="btn btn-ghost"
+        <AppButton
+          tag="a"
+          variant="ghost"
           :href="`/api/sessions/${session.id}/report/export`"
           download
           aria-label="导出 Markdown 报告"
         >
           导出 Markdown
-        </a>
-        <button type="button" class="btn btn-ghost" @click="$emit('close')">关闭</button>
-        <button type="button" class="btn btn-primary" @click="$emit('restart')">再来一场</button>
+        </AppButton>
+        <AppButton variant="ghost" @click="$emit('close')">关闭</AppButton>
+        <AppButton variant="primary" @click="$emit('restart')">再来一场</AppButton>
       </footer>
     </aside>
   </div>

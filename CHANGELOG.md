@@ -29,9 +29,16 @@
   - 复盘报告抽屉：分数方框、右上角「已完成」印章（落章动画）、能力维度、优势 / 短板、编号建议、逐题回顾
   - 移动端：≤960px 目录栏变抽屉、登录上下两段；≤720px 表单行纵向排列、报告全宽、对话头部换行
 - **交互升级**：
-  - 新增全局确认/输入对话框（`ui.js` + `DialogHost.vue`），替换浏览器原生 `confirm` / `prompt` / `alert`：跳过、结束面试、删除、注销、清除 Key、重命名、修改密码均为统一风格弹窗，支持 Esc 关闭与表单校验
+  - 新增全局确认/输入对话框（`ui/feedback.js` + `DialogHost.vue`），替换浏览器原生 `confirm` / `prompt` / `alert`：跳过、结束面试、删除、注销、清除 Key、重命名、修改密码均为统一风格弹窗，支持 Esc 关闭与表单校验
   - 新增轻提示 Toast（`ToastHost.vue`）：操作成功/失败以顶部浮层提示，替换原顶部错误横幅
   - 输入框随内容自动增高（最高 220px）；保留消息入场、抽屉滑入、印章落下、弹窗淡入四类动效，支持 `prefers-reduced-motion`
+  - 原生 `<select>` 全部替换为自绘下拉组件 `AppSelect.vue`（岗位、服务商预设）：弹出层与纸面风格统一，选项可带一行说明（岗位方向 / 服务商域名），支持方向键、Home/End、Enter/Esc、首字母跳转、点击外部关闭与 ARIA combobox 语义；弹层挂到 body，空间不足自动上翻，移动端不溢出屏幕
+  - 级别、难度由下拉改为分段选择（Segmented），3 个短选项一眼可见、一点即选；选择「自定义岗位」后自动聚焦输入框
+- **前端内部组件库 `frontend/src/ui/`**（零第三方依赖，详见 `docs/ui-kit.md`）：
+  - 设计变量抽到 `ui/tokens.css`（新增 `--tray`、`--focus-ring`、`--shadow-menu`、`--shadow-raised` 等语义 token），`style.css` 只留页面与布局样式
+  - 通用控件组件化：`AppButton`（`variant` / `size` / `block` / `tag`，统一 18 处按钮写法）、`AppSelect`、`AppSegmented`、`AppChipGroup`（键盘方向键切换 + `radiogroup` 语义），样式随组件 `<style scoped>` 封装
+  - `ui.js` 移入 `ui/feedback.js`（对话框与 Toast 的命令式服务），`ui/index.js` 统一导出组件
+  - 新增 `docs/ui-kit.md`：目录与样式归属、token 表、组件 API、何时抽组件、新增组件步骤与候选清单
 - 配色沿用第二版结构、改为暖色系：`--desk #efe6d8` / `--sheet #fffdf8` / `--ink #2a1c11` / `--pen #c2410c`（朱砂橙），同步更新所有硬编码色值、`theme-color` 与 favicon
 - 新增 `docs/design-system.md`：设计方向、token 系统、组件规范与「AI 套路」自检表
 - 更新 favicon / `theme-color` / 页面描述；`index.html` 标题保持「面试陪练 Agent」

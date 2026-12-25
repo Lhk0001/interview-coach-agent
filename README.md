@@ -56,8 +56,9 @@ interview-coach-agent/
 │   ├── src/
 │   │   ├── App.vue             # 登录态、页面布局与状态
 │   │   ├── api.js              # 接口封装与 401 统一处理
-│   │   ├── style.css           # 全局样式
-│   │   └── components/         # LoginView / SessionForm / SessionList / ChatPanel / EvalCard / ReportDrawer / LlmSettingsModal
+│   │   ├── style.css           # 页面与布局样式（设计变量在 ui/tokens.css）
+│   │   ├── ui/                 # 内部组件库：tokens.css、AppButton / AppSelect / AppSegmented / AppChipGroup、feedback.js（对话框与 Toast）
+│   │   └── components/         # 业务组件：LoginView / SessionForm / SessionList / ChatPanel / EvalCard / ReportDrawer / LlmSettingsModal / DialogHost / ToastHost
 │   ├── vite.config.js
 │   └── package.json
 ├── tests/                      # pytest：单元 / 流程 / 接口测试（MySQL 测试库）
@@ -69,6 +70,8 @@ interview-coach-agent/
 │   ├── architecture.md         # 架构、状态机、数据模型、提示词设计
 │   ├── api.md                  # 接口文档与示例
 │   ├── code-walkthrough.md     # 代码讲解：模块职责、请求链路、二次开发与调试
+│   ├── design-system.md        # 设计系统：配色 / 字体 / 布局 / 组件规范 / AI 套路自检
+│   ├── ui-kit.md               # 内部组件库：组件 API、设计变量、样式归属与新增组件约定
 │   ├── deployment.md           # 云服务器 / 生产部署指南（Caddy + HTTPS + 备份 + 排障）
 │   └── requirements.md         # 需求清单与状态追踪（各版本功能、状态、对应提交）
 ├── deploy/

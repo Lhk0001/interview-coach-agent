@@ -433,7 +433,8 @@ with _scope() as session:
 
 - `frontend/vite.config.js`：`server.proxy['/api']` → `process.env.VITE_API_TARGET || 'http://127.0.0.1:8100'`（同源代理使 HttpOnly Cookie 正常携带）。
 - `frontend/src/api.js`：`request(url, options)` 统一 `fetch`，非 2xx 抛带 `status` 的 `Error`；401 时 dispatch `auth:unauthorized` 事件；`api` 对象封装认证、LLM 配置、会话全部接口。
-- `frontend/src/main.js`：`createApp(App).use(...)` 挂载 + 引入 `style.css`。
+- `frontend/src/main.js`：`createApp(App)` 挂载，依次引入 `ui/tokens.css`（设计变量）与 `style.css`（页面与布局样式）。
+- `frontend/src/ui/`：内部组件库（`AppButton` / `AppSelect` / `AppSegmented` / `AppChipGroup` + `feedback.js` 对话框与 Toast 服务 + `tokens.css` 设计变量），详见 `docs/ui-kit.md`。
 - `frontend/index.html`：挂载点 `#app` + 内联 SVG favicon（无外部资源）。
 
 ### 4.2 `App.vue` —— 状态中心

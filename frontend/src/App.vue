@@ -1,13 +1,14 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api } from './api'
-import { confirmAction, notify, promptAction } from './ui'
+import { confirmAction, notify, promptAction } from './ui/feedback'
 import LoginView from './components/LoginView.vue'
 import SessionForm from './components/SessionForm.vue'
 import SessionList from './components/SessionList.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import ReportDrawer from './components/ReportDrawer.vue'
 import LlmSettingsModal from './components/LlmSettingsModal.vue'
+import { AppButton } from './ui'
 import DialogHost from './components/DialogHost.vue'
 import ToastHost from './components/ToastHost.vue'
 
@@ -482,9 +483,9 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <button type="button" class="btn btn-primary new-session-btn" :disabled="!!busy" @click="onRestart">
+      <AppButton variant="primary" class="new-session-btn" :disabled="!!busy" @click="onRestart">
         新建面试
-      </button>
+      </AppButton>
 
       <div class="sidebar-scroll">
         <SessionList
@@ -541,25 +542,20 @@ onUnmounted(() => {
             </div>
             <div class="header-actions">
               <template v-if="status === 'ongoing'">
-                <button type="button" class="btn btn-ghost" :disabled="!!busy" @click="onHint">
-                  提示
-                </button>
-                <button type="button" class="btn btn-ghost" :disabled="!!busy" @click="onSkip">
-                  跳过
-                </button>
-                <button type="button" class="btn btn-ghost danger" :disabled="!!busy" @click="onFinish">
+                <AppButton variant="ghost" :disabled="!!busy" @click="onHint">提示</AppButton>
+                <AppButton variant="ghost" :disabled="!!busy" @click="onSkip">跳过</AppButton>
+                <AppButton variant="danger-ghost" :disabled="!!busy" @click="onFinish">
                   结束面试
-                </button>
+                </AppButton>
               </template>
-              <button
+              <AppButton
                 v-else-if="report"
-                type="button"
-                class="btn btn-primary"
+                variant="primary"
                 :disabled="!!busy"
                 @click="showReport = true"
               >
                 查看复盘报告
-              </button>
+              </AppButton>
             </div>
           </header>
 

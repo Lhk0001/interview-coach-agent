@@ -1,60 +1,8 @@
 /* ==========================================================================
-   面试陪练 Agent · 设计系统「面试记录纸」
-   冷灰桌面 + 白色记录纸 + 钢笔蓝 + 等宽数字 + 印章（唯一出彩元素）
+   面试陪练 Agent · 页面与布局样式
+   设计变量见 ui/tokens.css，通用控件样式随组件放在 src/ui/ 下
    设计说明见 docs/design-system.md
    ========================================================================== */
-
-:root {
-  /* 桌面与纸面（暖白 / 杏纸） */
-  --desk: #efe6d8;
-  --rail: #fbf5eb;
-  --sheet: #fffdf8;
-  --sheet-2: #faf3e9;
-
-  /* 墨色（深棕墨） */
-  --ink: #2a1c11;
-  --ink-2: #4e3a29;
-  --muted: #86705a;
-  --faint: #b09c86;
-
-  /* 表格线（暖棕） */
-  --rule: #e7d8c5;
-  --rule-strong: #d4c0a8;
-
-  /* 朱砂橙（唯一主色） */
-  --pen: #c2410c;
-  --pen-strong: #9a3412;
-  --pen-wash: #fdf0e4;
-  --pen-line: #f1d0b3;
-
-  /* 判定色 */
-  --pass: #3f7d4e;
-  --pass-wash: #eef5ec;
-  --pass-line: rgba(63, 125, 78, 0.32);
-  --warn: #a35a08;
-  --warn-wash: #fbf1db;
-  --warn-line: rgba(163, 90, 8, 0.32);
-  --fail: #b0352a;
-  --fail-wash: #fbeae6;
-  --fail-line: rgba(176, 53, 42, 0.32);
-
-  /* 朱砂（仅印章与危险） */
-  --seal: #b93a1c;
-
-  --radius-sm: 4px;
-  --radius: 6px;
-  --radius-lg: 10px;
-
-  --shadow-sheet: 0 1px 0 rgba(42, 28, 17, 0.04), 0 14px 34px -22px rgba(42, 28, 17, 0.3);
-  --shadow-pop: 0 24px 64px -24px rgba(42, 28, 17, 0.4);
-
-  --font-sans: 'Noto Sans SC', 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei', system-ui,
-    -apple-system, sans-serif;
-  --font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, 'Liberation Mono',
-    monospace;
-
-  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
-}
 
 * {
   box-sizing: border-box;
@@ -95,7 +43,6 @@ ol {
 
 button,
 input,
-select,
 textarea {
   font: inherit;
   color: inherit;
@@ -165,7 +112,6 @@ button:disabled {
 }
 
 .field-input,
-select,
 textarea {
   width: 100%;
   border: 1px solid var(--rule);
@@ -183,29 +129,17 @@ textarea {
   min-height: 76px;
 }
 
-select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 30px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%236b7583' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 10px center;
-  cursor: pointer;
-}
-
 .field-input::placeholder,
 textarea::placeholder {
   color: var(--faint);
 }
 
 .field-input:hover,
-select:hover,
 textarea:hover {
   border-color: var(--rule-strong);
 }
 
 .field-input:focus,
-select:focus,
 textarea:focus {
   outline: none;
   border-color: var(--pen);
@@ -213,7 +147,6 @@ textarea:focus {
 }
 
 .field-input:disabled,
-select:disabled,
 textarea:disabled {
   background: var(--sheet-2);
   color: var(--muted);
@@ -223,80 +156,6 @@ textarea:disabled {
   font-size: 12.5px;
   color: var(--fail);
   line-height: 1.6;
-}
-
-/* ============================== 按钮 ============================== */
-
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border: 1px solid transparent;
-  border-radius: var(--radius);
-  padding: 8px 14px;
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1.4;
-  text-decoration: none;
-  white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.btn-primary {
-  background: var(--pen);
-  border-color: var(--pen);
-  color: #fff;
-}
-
-.btn-primary:hover:not(:disabled) {
-  background: var(--pen-strong);
-  border-color: var(--pen-strong);
-}
-
-.btn-ghost {
-  background: var(--sheet);
-  border-color: var(--rule);
-  color: var(--ink-2);
-}
-
-.btn-ghost:hover:not(:disabled) {
-  border-color: var(--rule-strong);
-  color: var(--ink);
-}
-
-.btn-ghost.danger {
-  color: var(--fail);
-}
-
-.btn-ghost.danger:hover:not(:disabled) {
-  border-color: var(--fail-line);
-  background: var(--fail-wash);
-}
-
-.btn-danger {
-  background: var(--fail);
-  border-color: var(--fail);
-  color: #fff;
-}
-
-.btn-danger:hover:not(:disabled) {
-  background: #8f3418;
-  border-color: #8f3418;
-}
-
-.btn-block {
-  width: 100%;
-}
-
-.btn-sm {
-  padding: 5px 10px;
-  font-size: 12px;
-}
-
-.btn-lg {
-  padding: 10px 22px;
-  font-size: 14px;
 }
 
 .link-btn {
@@ -848,34 +707,6 @@ textarea:disabled {
 
 .form-row .stepper {
   margin-top: 2px;
-}
-
-.chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 2px;
-}
-
-.chip {
-  padding: 5px 12px;
-  border: 1px solid var(--rule);
-  border-radius: var(--radius);
-  background: var(--sheet);
-  font-size: 13px;
-  color: var(--ink-2);
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.chip:hover {
-  border-color: var(--rule-strong);
-  color: var(--ink);
-}
-
-.chip.active {
-  background: var(--pen);
-  border-color: var(--pen);
-  color: #fff;
 }
 
 .stepper {

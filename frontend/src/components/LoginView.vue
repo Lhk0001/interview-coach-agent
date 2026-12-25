@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import { api } from '../api'
+import { AppButton } from '../ui'
 
 const emit = defineEmits(['authed'])
 
@@ -150,9 +151,9 @@ async function submit() {
 
             <p v-if="error" class="form-error">{{ error }}</p>
 
-            <button class="btn btn-primary auth-submit" type="submit" :disabled="busy">
+            <AppButton variant="primary" class="auth-submit" type="submit" :disabled="busy">
               {{ busy ? '请稍候…' : mode === 'login' ? '登录' : '注册并登录' }}
-            </button>
+            </AppButton>
           </form>
 
           <p class="auth-tip">

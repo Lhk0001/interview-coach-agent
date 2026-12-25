@@ -1,5 +1,5 @@
 <script setup>
-import { dismissToast, toasts } from '../ui'
+import { dismissToast, toasts } from '../ui/feedback'
 </script>
 
 <template>

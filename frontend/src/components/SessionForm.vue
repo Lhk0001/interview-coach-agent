@@ -1,5 +1,6 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { AppButton, AppChipGroup, AppSegmented, AppSelect } from '../ui'
 
 const CUSTOM_ROLE = '__custom__'
 
@@ -22,6 +23,22 @@ const localError = ref('')
 
 const minQuestions = computed(() => props.presets.max_questions?.min || 3)
 const maxQuestionsLimit = computed(() => props.presets.max_questions?.max || 10)
+
+const roleOptions = computed(() => [
+  ...props.presets.roles.map((item) => ({
+    value: item.role,
+    label: item.role,
+    desc: item.desc || '',
+  })),
+  { value: CUSTOM_ROLE, label: '自定义岗位…', desc: '列表里没有？自己填一个岗位名称' },
+])
+
+const customRoleInput = ref(null)
+watch(role, async (value) => {
+  if (value !== CUSTOM_ROLE) return
+  await nextTick()
+  customRoleInput.value?.focus()
+})
 
 function changeQuestions(delta) {
   const next = maxQuestions.value + delta
@@ -57,17 +74,18 @@ function submit() {
     </header>
 
     <div class="form-rows">
-      <label class="form-row">
+      <div class="form-row">
         <span class="form-label">应聘岗位</span>
         <div class="form-control">
-          <select v-model="role">
-            <option v-for="item in presets.roles" :key="item.role" :value="item.role">
-              {{ item.role }}
-            </option>
-            <option :value="CUSTOM_ROLE">自定义岗位…</option>
-          </select>
+          <AppSelect
+            v-model="role"
+            :options="roleOptions"
+            aria-label="应聘岗位"
+            :disabled="busy"
+          />
           <input
             v-if="role === CUSTOM_ROLE"
+            ref="customRoleInput"
             v-model="customRole"
             class="field-input"
             type="text"
@@ -75,41 +93,36 @@ function submit() {
             placeholder="输入岗位名称，如：算法工程师"
           />
         </div>
-      </label>
+      </div>
 
-      <label class="form-row">
+      <div class="form-row">
         <span class="form-label">级别</span>
         <div class="form-control">
-          <select v-model="level">
-            <option v-for="item in presets.levels" :key="item" :value="item">{{ item }}</option>
-          </select>
+          <AppSegmented v-model="level" :options="presets.levels" aria-label="级别" :disabled="busy" />
         </div>
-      </label>
+      </div>
 
-      <label class="form-row">
+      <div class="form-row">
         <span class="form-label">难度</span>
         <div class="form-control">
-          <select v-model="difficulty">
-            <option v-for="item in presets.difficulties" :key="item" :value="item">{{ item }}</option>
-          </select>
+          <AppSegmented
+            v-model="difficulty"
+            :options="presets.difficulties"
+            aria-label="难度"
+            :disabled="busy"
+          />
         </div>
-      </label>
+      </div>
 
       <div class="form-row">
         <span class="form-label">面试类型</span>
         <div class="form-control">
-          <div class="chips">
-            <button
-              v-for="item in presets.interview_types"
-              :key="item"
-              type="button"
-              class="chip"
-              :class="{ active: item === interviewType }"
-              @click="interviewType = item"
-            >
-              {{ item }}
-            </button>
-          </div>
+          <AppChipGroup
+            v-model="interviewType"
+            :options="presets.interview_types"
+            aria-label="面试类型"
+            :disabled="busy"
+          />
         </div>
       </div>
 
@@ -160,9 +173,9 @@ function submit() {
       <span class="form-note" :class="{ 'is-error': localError }">
         {{ localError || '建议按「结论、案例、量化结果」组织回答。' }}
       </span>
-      <button type="submit" class="btn btn-primary btn-lg" :disabled="busy">
+      <AppButton type="submit" variant="primary" size="lg" :disabled="busy">
         {{ busy ? '面试官正在准备开场…' : '开始面试' }}
-      </button>
+      </AppButton>
     </footer>
   </form>
 </template>

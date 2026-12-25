@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
+import { AppButton, AppSelect } from '../ui'
 
 const PROVIDERS = [
   {
@@ -74,13 +75,27 @@ const sourceLabel = computed(() => {
   return '服务器默认（Mock）'
 })
 
-function applyProvider() {
-  const item = PROVIDERS.find((entry) => entry.key === provider.value)
+function applyProvider(key) {
+  const item = PROVIDERS.find((entry) => entry.key === key)
   if (item?.base_url) {
     baseUrl.value = item.base_url
     model.value = item.model
   }
 }
+
+const providerOptions = computed(() =>
+  PROVIDERS.map((item) => {
+    let desc = '自定义 Base URL 与模型'
+    if (item.base_url) {
+      try {
+        desc = new URL(item.base_url).host
+      } catch (e) {
+        desc = item.base_url
+      }
+    }
+    return { value: item.key, label: item.label, desc }
+  }),
+)
 
 function submit() {
   localError.value = ''
@@ -155,14 +170,16 @@ function submit() {
         </div>
 
         <div class="field-row">
-          <label class="field">
+          <div class="field">
             <span>服务商预设</span>
-            <select v-model="provider" :disabled="busy" @change="applyProvider">
-              <option v-for="item in PROVIDERS" :key="item.key" :value="item.key">
-                {{ item.label }}
-              </option>
-            </select>
-          </label>
+            <AppSelect
+              v-model="provider"
+              :options="providerOptions"
+              aria-label="服务商预设"
+              :disabled="busy"
+              @change="applyProvider"
+            />
+          </div>
           <label class="field">
             <span>模型名称</span>
             <input
@@ -201,14 +218,9 @@ function submit() {
               :placeholder="keyPlaceholder"
               :disabled="busy"
             />
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              :disabled="busy"
-              @click="showKey = !showKey"
-            >
+            <AppButton variant="ghost" size="sm" :disabled="busy" @click="showKey = !showKey">
               {{ showKey ? '隐藏' : '显示' }}
-            </button>
+            </AppButton>
           </div>
         </label>
 
@@ -222,21 +234,18 @@ function submit() {
       </div>
 
       <div class="modal-foot">
-        <button
+        <AppButton
           v-if="info.source === 'runtime'"
-          type="button"
-          class="btn btn-ghost danger"
+          variant="danger-ghost"
           :disabled="busy"
           @click="emit('clear')"
         >
           清除我的 Key
-        </button>
-        <button type="button" class="btn btn-ghost" :disabled="busy" @click="emit('close')">
-          取消
-        </button>
-        <button type="submit" class="btn btn-primary" :disabled="busy">
+        </AppButton>
+        <AppButton variant="ghost" :disabled="busy" @click="emit('close')">取消</AppButton>
+        <AppButton type="submit" variant="primary" :disabled="busy">
           {{ busy ? '保存中…' : '保存并启用' }}
-        </button>
+        </AppButton>
       </div>
     </form>
   </div>

@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import EvalCard from './EvalCard.vue'
+import { AppButton } from '../ui'
 
 const props = defineProps({
   detail: { type: Object, required: true },
@@ -158,22 +159,20 @@ onMounted(() => {
           ></textarea>
           <div class="composer-actions">
             <span class="composer-tip">建议按「结论 + 案例 + 量化结果」的结构作答</span>
-            <button
-              type="button"
-              class="btn btn-primary btn-send"
+            <AppButton
+              variant="primary"
+              class="btn-send"
               :disabled="!!busy || !draft.trim()"
               @click="send"
             >
               {{ busy === 'answer' ? '评估中…' : '发送回答' }}
-            </button>
+            </AppButton>
           </div>
         </div>
       </template>
       <div v-else class="finished-bar">
         <span>本次面试已结束，可以查看复盘报告。</span>
-        <button type="button" class="btn btn-primary" @click="$emit('open-report')">
-          查看复盘报告
-        </button>
+        <AppButton variant="primary" @click="$emit('open-report')">查看复盘报告</AppButton>
       </div>
     </footer>
   </section>
