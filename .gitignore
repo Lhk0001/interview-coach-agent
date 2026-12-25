@@ -27,3 +27,6 @@ npm-debug.log*
 .idea/
 .DS_Store
 Thumbs.db
+
+# 工作区本地记忆（含部署/数据库等敏感信息，不要提交）
+.workbuddy/
