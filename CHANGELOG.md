@@ -6,6 +6,7 @@
 
 ### Added
 
+- 新增开发规范 [`docs/development-guide.md`](docs/development-guide.md) 与根目录 [`AGENTS.md`](AGENTS.md)：约定每次开发先读规范，覆盖开发流程、数据库设计与旧库迁移、后端/前端/内部组件库规范、安全清单、测试要求、文档同步矩阵、检查命令、提交与发布流程、规范维护约定与自检清单
 - **简历文件上传与版本管理**（`backend/resumes.py`）：
   - 支持上传 PDF / DOCX / TXT / MD 简历文件（后缀校验，`.doc` 明确提示不支持；TXT/MD 按 `utf-8-sig → utf-8 → gb18030` 解码回退）
   - 后台同步提取纯文本：PDF 用 `pypdf`（加密/无文字扫描件给出明确提示），DOCX 用标准库 `zipfile` + `xml.etree.ElementTree` 解析段落/表格/内容控件，提取文本规范化并截断到 20000 字，存入 `resume_versions.text_content`

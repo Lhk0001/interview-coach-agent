@@ -69,6 +69,7 @@ interview-coach-agent/
 │   ├── init_db.py              # 初始化数据库与数据表（幂等）
 │   └── mysql/init/01-init.sql  # MySQL 首次启动建库 / 授权脚本（供 docker compose 挂载）
 ├── docs/
+│   ├── development-guide.md    # 开发规范：开发流程、数据/后端/前端/测试/文档/提交发布规范与自检清单
 │   ├── architecture.md         # 架构、状态机、数据模型、提示词设计
 │   ├── api.md                  # 接口文档与示例
 │   ├── code-walkthrough.md     # 代码讲解：模块职责、请求链路、二次开发与调试
@@ -78,6 +79,7 @@ interview-coach-agent/
 │   └── requirements.md         # 需求清单与状态追踪（各版本功能、状态、对应提交）
 ├── deploy/
 │   └── Caddyfile               # 生产环境 Caddy 反代配置（自动 HTTPS、SSE 不缓冲）
+├── AGENTS.md                   # 开发约定入口（指向 docs/development-guide.md）
 ├── .github/workflows/ci.yml    # CI：uv sync + ruff + pytest + 冒烟 + 前端构建
 ├── .env.example                # 大模型与数据库配置样例（本地 / compose）
 ├── .env.production.example     # 生产部署环境变量样例（docker-compose.prod.yml）
@@ -301,6 +303,7 @@ $env:LOG_FORMAT="json"; $env:LOG_LEVEL="DEBUG"; uv run uvicorn backend.main:app 
 
 ## 文档
 
+- [开发规范](docs/development-guide.md)：开发前必读——流程、数据表与迁移、后端/前端/组件库规范、测试、文档同步矩阵、提交发布与自检清单（`AGENTS.md` 为摘要入口）
 - [架构设计](docs/architecture.md)：模块职责、状态机、MySQL 数据模型、提示词与评分设计、测试策略
 - [API 文档](docs/api.md)：接口列表、请求/响应示例、错误约定
 - [部署指南](docs/deployment.md)：云服务器部署（Docker Compose + Caddy HTTPS）、备份恢复、升级、排障与安全清单
