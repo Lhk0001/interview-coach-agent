@@ -191,14 +191,34 @@ docker compose -f docker-compose.prod.yml exec app tail -n 50 /app/logs/app.log
 
 ### 8.2 更新升级
 
+先备份数据库（见 8.4），再按下面任一方式发布。两种方式都会保留 `mysql-data` 等命名卷和 `.env`，数据不受影响；仅修改 `.env` 时无需 `--build`，执行 `up -d` 即可让 `app` 重建生效。
+
+**方式 A：一键发布脚本（推荐，不依赖服务器访问 GitHub）**
+
+在本地仓库根目录执行（Git Bash）：
+
 ```bash
-# 升级前先备份（见 8.3）
+# 可选：配置 SSH 免密，之后发布不用输密码
+ssh-copy-id ubuntu@服务器公网IP
+
+# 把本地已提交的代码打包 → 上传 → 服务器解压替换 → 重建 → 健康检查
+bash scripts/deploy-prod.sh
+# 覆盖默认值示例：
+# SERVER=1.2.3.4 HEALTH_URL=https://interview.example.com/api/health bash scripts/deploy-prod.sh
+```
+
+脚本行为：工作区有未提交改动会拒绝执行（只发布 `HEAD`）→ `git archive` 打包 → `scp` 上传 → 服务器把旧目录移到 `/tmp/interview-coach-agent.old` 作备份 → 保留原 `.env` → `docker compose -f docker-compose.prod.yml up -d --build` → 轮询 `HEALTH_URL` 直到返回 ok。回滚时在服务器执行 `rm -rf /opt/interview-coach && mv /tmp/interview-coach-agent.old /opt/interview-coach && cd /opt/interview-coach && docker compose -f docker-compose.prod.yml up -d --build`。
+
+**方式 B：服务器上 `git pull`（服务器能直连代码仓库时）**
+
+```bash
+cd /opt/interview-coach
 git pull
 docker compose -f docker-compose.prod.yml up -d --build
 docker image prune -f        # 清理旧镜像（可选）
 ```
 
-`mysql-data` 等命名卷会保留，数据不受影响。仅修改 `.env` 时无需 `--build`，执行 `up -d` 即可让 `app` 重建生效。
+> 服务器用 git 方式时，首次部署建议直接 `git clone` 到 `/opt/interview-coach`；`.env` 不进仓库，需在服务器上单独维护。本机（大陆网络）push 到 GitHub 需要代理，若本地 `git push` 不通可改用方式 A，或先把代理启动再推。
 
 ### 8.3 停止 / 重启 / 删除
 
