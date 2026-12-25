@@ -58,6 +58,8 @@ _request_llm_override: ContextVar[Optional[Dict[str, str]]] = ContextVar(
 # 登录用户自定义模型配置：内存缓存 + 每用户一个本地 JSON 文件（权限 0600，不写日志明文）
 _user_llm_cache: Dict[str, Dict[str, str]] = {}
 _user_llm_loaded: Set[str] = set()
+# 多 worker 共享同一份配置目录时，用文件 (mtime_ns, size) 判断缓存是否过期
+_user_llm_stamp: Dict[str, Optional[tuple]] = {}
 _runtime_llm_lock = threading.Lock()
 
 DEFAULT_LOG_LEVEL = "INFO"
@@ -138,6 +140,24 @@ def log_backup_count() -> int:
     return _int_env("LOG_BACKUP_COUNT", DEFAULT_LOG_BACKUP_COUNT, 0)
 
 
+def db_pool_size() -> int:
+    """数据库连接池常驻连接数（DATABASE_POOL_SIZE，默认 10）。"""
+    load_env()
+    return _int_env("DATABASE_POOL_SIZE", 10, 1)
+
+
+def db_max_overflow() -> int:
+    """连接池突发连接数（DATABASE_MAX_OVERFLOW，默认 20）。"""
+    load_env()
+    return _int_env("DATABASE_MAX_OVERFLOW", 20, 0)
+
+
+def auth_rate_limit_per_minute() -> int:
+    """登录 / 注册每 IP 每分钟允许的请求数（AUTH_RATE_LIMIT_PER_MINUTE，默认 10；0 关闭）。"""
+    load_env()
+    return _int_env("AUTH_RATE_LIMIT_PER_MINUTE", 10, 0)
+
+
 # ------------------------------ API Key 脱敏 ------------------------------
 
 
@@ -202,14 +222,28 @@ def _read_user_llm_file(user_id: str) -> Optional[Dict[str, str]]:
     return {"api_key": api_key, "base_url": base_url, "model": model}
 
 
+def _user_llm_file_stamp(user_id: str) -> Optional[tuple]:
+    """用户配置文件当前指纹 (mtime_ns, size)；不存在或无持久化目录时为 None。"""
+    path = _user_llm_path(user_id)
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
 def _load_user_llm(user_id: str) -> Optional[Dict[str, str]]:
+    stamp = _user_llm_file_stamp(user_id)
     with _runtime_llm_lock:
-        if user_id in _user_llm_loaded:
+        if user_id in _user_llm_loaded and _user_llm_stamp.get(user_id) == stamp:
             cached = _user_llm_cache.get(user_id)
             return dict(cached) if cached else None
     record = _read_user_llm_file(user_id)
     with _runtime_llm_lock:
         _user_llm_loaded.add(user_id)
+        _user_llm_stamp[user_id] = stamp
         if record:
             _user_llm_cache[user_id] = record
         else:
@@ -272,6 +306,8 @@ def set_runtime_llm_config(
         _user_llm_cache[user_id] = record
         _user_llm_loaded.add(user_id)
     _persist_user_llm(user_id, record)
+    with _runtime_llm_lock:
+        _user_llm_stamp[user_id] = _user_llm_file_stamp(user_id)
     return llm_public_settings(user_id)
 
 
@@ -281,6 +317,8 @@ def clear_runtime_llm_config(user_id: str) -> None:
         _user_llm_cache.pop(user_id, None)
         _user_llm_loaded.add(user_id)
     _persist_user_llm(user_id, None)
+    with _runtime_llm_lock:
+        _user_llm_stamp[user_id] = _user_llm_file_stamp(user_id)
 
 
 def load_runtime_llm_config(user_id: str) -> bool:
@@ -297,6 +335,7 @@ def reset_runtime_llm_cache() -> None:
     with _runtime_llm_lock:
         _user_llm_cache.clear()
         _user_llm_loaded.clear()
+        _user_llm_stamp.clear()
 
 
 # ------------------------------ 请求级 Key（ContextVar） ------------------------------

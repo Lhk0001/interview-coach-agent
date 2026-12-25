@@ -159,6 +159,24 @@ def test_persistence_disabled_writes_nothing(tmp_path, monkeypatch):
     assert not (tmp_path / "mem_user.json").exists()
 
 
+def test_runtime_config_cache_refreshes_when_file_changes_externally(tmp_path, monkeypatch):
+    """多 worker 共享配置目录：另一进程改写文件后，本进程缓存应按文件指纹失效重读。"""
+    monkeypatch.setenv("LLM_CONFIG_DIR", str(tmp_path))
+    config.reset_runtime_llm_cache()
+    user_id = "multi_worker_user"
+    config.set_runtime_llm_config(user_id, api_key=CUSTOM_KEY, model="first-model")
+    assert config.llm_settings(user_id)["model"] == "first-model"
+
+    # 模拟另一个 worker 写入新配置（文件 mtime / size 变化）
+    config._persist_user_llm(
+        user_id,
+        {"api_key": OTHER_KEY, "base_url": "https://other.example/v1", "model": "second-model"},
+    )
+    settings = config.llm_settings(user_id)
+    assert settings["model"] == "second-model"
+    assert settings["api_key"] == OTHER_KEY
+
+
 # ------------------------------ 接口（需登录） ------------------------------
 
 

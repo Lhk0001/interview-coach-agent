@@ -7,7 +7,7 @@ from typing import Iterator, Optional
 
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine, make_url
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from . import config
@@ -31,12 +31,16 @@ def get_engine() -> Engine:
                 extra={"database_url": _masked_url(url)},
             )
             _engine.dispose()
-        _engine = create_engine(
-            url,
-            pool_pre_ping=True,
-            pool_recycle=1800,
-            future=True,
-        )
+        engine_kwargs: dict = {
+            "pool_pre_ping": True,
+            "pool_recycle": 1800,
+            "future": True,
+        }
+        # 连接池调大（默认 5+10 太小）：SQLite 使用独立池实现，不接受 pool_size
+        if not url.startswith("sqlite"):
+            engine_kwargs["pool_size"] = config.db_pool_size()
+            engine_kwargs["max_overflow"] = config.db_max_overflow()
+        _engine = create_engine(url, **engine_kwargs)
         _engine_url = url
         _session_factory = sessionmaker(bind=_engine, expire_on_commit=False, future=True)
         logger.info("数据库引擎已创建", extra={"database_url": _masked_url(url)})
@@ -133,13 +137,26 @@ def _migrate_schema(engine: Engine) -> None:
         )
 
 
+def _is_table_exists_error(exc: Exception) -> bool:
+    """MySQL 1050（表已存在）/ 1061（索引名重复）：多 worker 同时首次建表时的竞态。"""
+    orig = getattr(exc, "orig", exc)
+    args = getattr(orig, "args", ())
+    return bool(args) and args[0] in (1050, 1061)
+
+
 def init_db(*, drop_all: bool = False) -> None:
     """建表（可选先删除重建），并对旧库做兼容迁移。连接失败抛 RuntimeError。"""
     engine = get_engine()
     try:
         if drop_all:
             Base.metadata.drop_all(bind=engine)
-        Base.metadata.create_all(bind=engine)
+        try:
+            Base.metadata.create_all(bind=engine)
+        except SQLAlchemyError as exc:
+            # 多个 uvicorn worker 同时首次启动时，另一个进程可能已抢先建好表
+            if not _is_table_exists_error(exc):
+                raise
+            logger.info("建表已由其他进程完成，跳过", extra={"error": str(exc)})
         _migrate_schema(engine)
     except OperationalError as exc:
         logger.error(

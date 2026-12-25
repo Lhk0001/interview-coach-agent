@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- 登录 / 注册按 IP 限流（默认 10 次/分钟，`AUTH_RATE_LIMIT_PER_MINUTE=0` 关闭；超限返回 429），防止 scrypt 被暴力请求打满 CPU
+- 新增 `scripts/loadtest.py` 压测脚本（`health` / `api` / `stream` 三种模式）
+- 生产编排默认 2 个 uvicorn worker（`APP_WORKERS` 可调）；`.env.production.example` 增加并发与性能可选项
+- `tests/test_ratelimit.py` 及多 worker 配置缓存刷新用例
+
+### Fixed
+
+- **流式回答不再阻塞事件循环**：`answer_stream` 改为在线程池中逐事件迭代同步生成器，大模型评估 / 出题期间其他请求可正常响应
+- 数据库连接池调大（SQLAlchemy 默认 5+10 → 10+20，可用 `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` 调整）
+- 多 worker 共享 `data/users/*.json` 时按文件 (mtime, size) 指纹失效缓存，用户自定义 Key 改动跨 worker 即时生效
+- 多 worker 首次启动并发建表（MySQL 1050 / 1061）不再导致启动失败
+
 ### Changed
 
 - **前端界面与交互全面改版**（设计方向「暖色 · 朱砂/琥珀工作台」：暖杏桌面 + 暖白记录纸 + 深棕墨 + 朱砂橙主色 + 等宽数字 + 印章，详见 `docs/design-system.md`）：

@@ -346,9 +346,41 @@ server {
 
 3. `nginx -t && systemctl reload nginx`，`.env` 保持 `COOKIE_SECURE=true`。
 
-## 12. 部署限制与扩展
+## 12. 并发能力与扩展
 
-- **仅支持单实例**：`data/users/<user_id>.json` 里的每用户 Key 存在本机 `app-data` 卷，多个 `app` 副本之间不共享；会话、报告等业务数据在 MySQL，可共享。
+### 12.1 单机并发能力（2 核 2G，默认配置）
+
+| 场景 | 量级 | 说明 |
+|---|---|---|
+| 打开页面 / 静态资源 | 200~500 并发 | gzip 后 JS 约 49KB + CSS 7KB，带宽 200Mbps 不是瓶颈 |
+| `/api/health` 等纯接口 | 数百 req/s | 双 worker 实测约 500 req/s（随机器浮动） |
+| 普通业务接口（登录后列表 / 详情） | 100~200 req/s，50~100 人同时在线轻度使用 | 每 worker 连接池 10+20，2 worker 合计最多 60 连接 |
+| 同时进行的流式对话 | 10~20 个（受上游大模型限流与 2 核 CPU 限制） | 已修复事件循环阻塞；Mock 模式更快 |
+| 登录 / 注册 | 默认每 IP 10 次 / 分钟 | 超出返回 429，`AUTH_RATE_LIMIT_PER_MINUTE` 可调 |
+
+相关环境变量（`.env`，均有默认值，可不填）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `APP_WORKERS` | `2` | uvicorn 进程数；2 核建议 2，每进程约 150~200M 内存 |
+| `DATABASE_POOL_SIZE` | `10` | 每进程常驻数据库连接数 |
+| `DATABASE_MAX_OVERFLOW` | `20` | 每进程突发连接数（2 worker 合计最多 60，MySQL 默认上限 151） |
+| `AUTH_RATE_LIMIT_PER_MINUTE` | `10` | 每 IP 每分钟登录 / 注册上限，`0` 关闭 |
+
+压测（服务启动后，在服务器或本地执行）：
+
+```bash
+uv run python scripts/loadtest.py --url http://127.0.0.1:8100 --mode health --concurrency 10 --duration 5
+uv run python scripts/loadtest.py --url http://127.0.0.1:8100 --mode api --concurrency 5 --duration 5
+uv run python scripts/loadtest.py --url http://127.0.0.1:8100 --mode stream --concurrency 3 --duration 10
+```
+
+> `api` / `stream` 模式每个并发会注册一个临时账号，默认限流 10 次/分钟下并发超过 10 会被 429 挡住（可临时调大 `AUTH_RATE_LIMIT_PER_MINUTE`）；`stream` 结果还取决于所配大模型的速率限制。
+
+### 12.2 横向扩展限制
+
+- **同容器多 worker 已支持**：`APP_WORKERS` 默认 2；用户 Key 的 `data/users/<user_id>.json` 在同一 `app-data` 卷内共享，文件带 (mtime, size) 指纹，跨 worker 改动即时生效。
+- **多个 app 副本（不同机器 / 多容器）仍不支持直接共享**：每用户 Key 存在本机 `app-data` 卷，多个副本之间不共享；会话、报告等业务数据在 MySQL，可共享。
 - 如需横向扩展（多副本 / 负载均衡 / K8s），需要先把每用户 Key 配置迁移到共享存储或数据库，并把日志改为纯 stdout 采集（`LOG_FILE=` 留空）。
 - 部署到**托管容器服务**（如云厂商容器服务、Serverless 容器）时思路相同：镜像用根目录 `Dockerfile` 构建，数据库用托管 MySQL 并把 `DATABASE_URL` 改为其连接串，进程监听 `0.0.0.0:8100`，再用平台网关或反代做 HTTPS。
 

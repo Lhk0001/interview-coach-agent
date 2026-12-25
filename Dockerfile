@@ -12,6 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     APP_HOST=0.0.0.0 \
     APP_PORT=8100 \
+    APP_WORKERS=2 \
     LOG_LEVEL=INFO \
     LOG_FORMAT=json \
     LOG_FILE=/app/logs/app.log \
@@ -28,4 +29,5 @@ COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 EXPOSE 8100
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/api/health', timeout=3)" || exit 1
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8100"]
+# 多 worker：1 个流式回答在进行 LLM 调用时，另一个 worker 仍可响应其他请求
+CMD ["sh", "-c", "exec uvicorn backend.main:app --host 0.0.0.0 --port 8100 --workers ${APP_WORKERS:-2}"]

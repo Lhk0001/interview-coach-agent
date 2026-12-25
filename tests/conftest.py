@@ -56,6 +56,8 @@ def isolated_env(monkeypatch):
     monkeypatch.setenv("LOG_FORMAT", "text")
     monkeypatch.setenv("LOG_FILE", "")
     monkeypatch.setenv("LLM_CONFIG_DIR", "")
+    # 测试不启用登录 / 注册限流（专用用例会单独打开）
+    monkeypatch.setenv("AUTH_RATE_LIMIT_PER_MINUTE", "0")
 
     from backend import config, db
 

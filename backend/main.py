@@ -14,10 +14,12 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from . import auth, config, db, prompts, security, store
 from .agent import AgentError, InterviewAgent
 from .llm import build_llm
+from .ratelimit import SlidingWindowLimiter
 from .logging_config import (
     REQUEST_ID_HEADER,
     normalize_request_id,
@@ -201,6 +203,19 @@ def _run(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 
 # ------------------------------ 认证路由 ------------------------------
 
+# 登录 / 注册按 IP 做内存限流（scrypt 是 CPU 密集操作，防止脚本打满 CPU）
+_auth_limiter = SlidingWindowLimiter()
+
+
+def _check_auth_rate_limit(request: Request) -> None:
+    """同一 IP 超过每分钟上限时返回 429（AUTH_RATE_LIMIT_PER_MINUTE=0 可关闭）。"""
+    limit = config.auth_rate_limit_per_minute()
+    if limit <= 0:
+        return
+    client = request.client.host if request.client else "unknown"
+    if not _auth_limiter.allow(f"auth:{client}", limit):
+        raise HTTPException(status_code=429, detail="操作过于频繁，请稍后再试")
+
 
 def _login_response(response: Response, user: Dict[str, Any]) -> None:
     token, _ = auth.issue_token(user["id"])
@@ -208,8 +223,9 @@ def _login_response(response: Response, user: Dict[str, Any]) -> None:
 
 
 @app.post("/api/auth/register", status_code=201)
-def register(payload: AuthIn, response: Response) -> Dict[str, Any]:
+def register(payload: AuthIn, request: Request, response: Response) -> Dict[str, Any]:
     """注册新用户并自动登录（写入 HttpOnly Cookie）。"""
+    _check_auth_rate_limit(request)
     try:
         username = security.validate_username(payload.username)
         password = security.validate_password(payload.password)
@@ -227,7 +243,8 @@ def register(payload: AuthIn, response: Response) -> Dict[str, Any]:
 
 
 @app.post("/api/auth/login")
-def login(payload: AuthIn, response: Response) -> Dict[str, Any]:
+def login(payload: AuthIn, request: Request, response: Response) -> Dict[str, Any]:
+    _check_auth_rate_limit(request)
     username = (payload.username or "").strip()
     record = store.get_user_by_username(username)
     if not record or not security.verify_password(payload.password, record["password_hash"]):
@@ -538,13 +555,21 @@ def answer(session_id: str, payload: AnswerIn, user: CurrentUser) -> Dict[str, A
 async def answer_stream(
     session_id: str, payload: AnswerIn, user: CurrentUser
 ) -> StreamingResponse:
-    """流式回答：SSE 依次返回 evaluation（评估）→ delta（打字机分片）→ done（最终详情）。"""
+    """流式回答：SSE 依次返回 evaluation（评估）→ delta（打字机分片）→ done（最终详情）。
+
+    agent.stream_answer 是同步生成器，内部含两次同步大模型调用（评估 / 出题，各数秒）；
+    每次取下一个事件都交给线程池执行，避免阻塞事件循环导致其他请求被卡住。
+    """
     user_id = user["id"]
     agent = get_request_agent(user_id)
 
     async def event_generator():
+        events = agent.stream_answer(session_id, payload.content, user_id)
         try:
-            for event in agent.stream_answer(session_id, payload.content, user_id):
+            while True:
+                event = await run_in_threadpool(next, events, None)
+                if event is None:
+                    break
                 if event["type"] == "delta":
                     await asyncio.sleep(0.02)
                 yield (
@@ -553,6 +578,11 @@ async def answer_stream(
                 )
         except AgentError as exc:
             yield f"event: error\ndata: {json.dumps({'detail': str(exc)}, ensure_ascii=False)}\n\n"
+        finally:
+            try:
+                await run_in_threadpool(events.close)
+            except Exception:  # pragma: no cover - 生成器已结束或已关闭
+                pass
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
