@@ -1,12 +1,15 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api } from './api'
+import { confirmAction, notify, promptAction } from './ui'
 import LoginView from './components/LoginView.vue'
 import SessionForm from './components/SessionForm.vue'
 import SessionList from './components/SessionList.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import ReportDrawer from './components/ReportDrawer.vue'
 import LlmSettingsModal from './components/LlmSettingsModal.vue'
+import DialogHost from './components/DialogHost.vue'
+import ToastHost from './components/ToastHost.vue'
 
 const authReady = ref(false)
 const user = ref(null)
@@ -21,19 +24,14 @@ const detail = ref(null)
 const draft = ref('')
 const busy = ref('')
 const streaming = ref(null)
-const error = ref('')
 const showReport = ref(false)
 const showLlmSettings = ref(false)
 const llmConfig = ref(null)
 const llmBusy = ref(false)
+const sidebarOpen = ref(false)
 
-let errorTimer = null
 function showError(message) {
-  error.value = message || '操作失败，请稍后重试'
-  clearTimeout(errorTimer)
-  errorTimer = setTimeout(() => {
-    error.value = ''
-  }, 6000)
+  notify(message || '操作失败，请稍后重试', 'error', 5000)
 }
 
 const currentSession = computed(() => detail.value?.session || null)
@@ -59,11 +57,10 @@ const busyText = computed(() => BUSY_TEXT[busy.value] || '处理中…')
 
 const modeText = computed(() => {
   if (!health.value) return '连接后端中…'
-  if (health.value.mode === 'mock') return 'Mock 演示模式 · 无需 API Key'
-  let suffix = ''
-  if (health.value.source === 'runtime') suffix = ' · 我的 Key'
-  else if (health.value.source === 'request') suffix = ' · 请求级 Key'
-  return `已接入模型 · ${health.value.model}${suffix}`
+  if (health.value.mode === 'mock') return 'Mock 演示模式，无需 Key'
+  if (health.value.source === 'runtime') return `我的 Key：${health.value.model}`
+  if (health.value.source === 'request') return `请求级 Key：${health.value.model}`
+  return `已接入 ${health.value.model}`
 })
 
 async function refreshSessions() {
@@ -95,6 +92,7 @@ async function openSession(id) {
   if (busy.value) return
   busy.value = 'loading'
   showReport.value = false
+  sidebarOpen.value = false
   try {
     detail.value = await api.getSession(id)
     draft.value = ''
@@ -108,11 +106,11 @@ async function openSession(id) {
 async function onCreate(form) {
   if (busy.value) return
   busy.value = 'create'
-  error.value = ''
   try {
     detail.value = await api.createSession(form)
     draft.value = ''
     showReport.value = false
+    sidebarOpen.value = false
     refreshSessions()
   } catch (e) {
     showError(e.message)
@@ -124,7 +122,6 @@ async function onCreate(form) {
 async function onAnswer(text) {
   if (busy.value || !currentSession.value) return
   busy.value = 'answer'
-  error.value = ''
   streaming.value = { answer: text, text: '', evaluation: null }
   try {
     await api.answerStream(currentSession.value.id, text, (event) => {
@@ -152,7 +149,6 @@ async function onAnswer(text) {
 async function onHint() {
   if (busy.value || !currentSession.value) return
   busy.value = 'hint'
-  error.value = ''
   try {
     detail.value = (await api.hint(currentSession.value.id)).detail
   } catch (e) {
@@ -164,9 +160,13 @@ async function onHint() {
 
 async function onSkip() {
   if (busy.value || !currentSession.value) return
-  if (!window.confirm('确定跳过当前题目吗？')) return
+  const ok = await confirmAction({
+    title: '跳过当前题目？',
+    message: '跳过后本题不会计分，面试官会直接进入下一题。',
+    confirmText: '跳过本题',
+  })
+  if (!ok) return
   busy.value = 'skip'
-  error.value = ''
   try {
     const res = await api.skip(currentSession.value.id)
     detail.value = res.detail
@@ -181,9 +181,14 @@ async function onSkip() {
 
 async function onFinish() {
   if (busy.value || !currentSession.value) return
-  if (!window.confirm('确定提前结束面试并生成复盘报告吗？')) return
+  const ok = await confirmAction({
+    title: '提前结束面试？',
+    message: '结束后将立即生成复盘报告，未作答的题目不会计入评估。',
+    confirmText: '结束并生成报告',
+    tone: 'danger',
+  })
+  if (!ok) return
   busy.value = 'finish'
-  error.value = ''
   try {
     detail.value = (await api.finish(currentSession.value.id)).detail
     refreshSessions()
@@ -197,7 +202,13 @@ async function onFinish() {
 
 async function onDelete(id) {
   if (busy.value) return
-  if (!window.confirm('确定删除这条面试记录吗？删除后不可恢复。')) return
+  const ok = await confirmAction({
+    title: '删除这条面试记录？',
+    message: '该场面试的对话、评分与复盘报告将一并删除，且不可恢复。',
+    confirmText: '删除',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api.deleteSession(id)
     if (currentSession.value?.id === id) {
@@ -205,6 +216,7 @@ async function onDelete(id) {
       showReport.value = false
     }
     refreshSessions()
+    notify('面试记录已删除')
   } catch (e) {
     showError(e.message)
   }
@@ -212,20 +224,30 @@ async function onDelete(id) {
 
 async function onRename(item) {
   if (busy.value) return
-  const title = window.prompt('请输入新的会话标题', item.title)
-  if (title === null) return
-  const trimmed = (title || '').trim()
-  if (!trimmed) {
-    showError('会话标题不能为空')
-    return
-  }
-  error.value = ''
+  const result = await promptAction({
+    title: '重命名面试',
+    message: '给这场面试起一个方便回忆的标题。',
+    fields: [
+      {
+        name: 'title',
+        label: '会话标题',
+        value: item.title,
+        maxlength: 60,
+        required: true,
+        requiredMessage: '会话标题不能为空',
+        placeholder: '例如：字节跳动后端一面',
+      },
+    ],
+    confirmText: '保存标题',
+  })
+  if (!result) return
   try {
-    const res = await api.renameSession(item.id, trimmed)
+    const res = await api.renameSession(item.id, result.title)
     if (currentSession.value?.id === item.id && detail.value) {
       detail.value = { ...detail.value, session: res.session }
     }
     refreshSessions()
+    notify('标题已更新')
   } catch (e) {
     if (e.status !== 401) showError(e.message)
   }
@@ -235,7 +257,6 @@ function onRestart() {
   showReport.value = false
   detail.value = null
   draft.value = ''
-  error.value = ''
 }
 
 function resetState() {
@@ -251,7 +272,7 @@ function resetState() {
   showReport.value = false
   showLlmSettings.value = false
   llmConfig.value = null
-  error.value = ''
+  sidebarOpen.value = false
 }
 
 function applyLlmInfo(info) {
@@ -269,7 +290,7 @@ async function loadWorkspace() {
     await refreshSessions()
   } catch (e) {
     if (e.status !== 401) {
-      showError('无法连接后端服务，请确认后端已启动（默认 http://127.0.0.1:8100）')
+      showError('无法连接后端服务，请稍后刷新页面重试')
     }
   }
 }
@@ -277,7 +298,6 @@ async function loadWorkspace() {
 async function onAuthed(currentUser) {
   user.value = currentUser
   authReady.value = true
-  error.value = ''
   await loadWorkspace()
 }
 
@@ -293,28 +313,51 @@ async function onLogout() {
 
 async function onChangePassword() {
   if (busy.value) return
-  const oldPassword = window.prompt('请输入当前密码')
-  if (oldPassword === null) return
-  if (!oldPassword) {
-    showError('请输入当前密码')
-    return
-  }
-  const newPassword = window.prompt('请输入新密码（至少 6 位）')
-  if (newPassword === null) return
-  if (newPassword.length < 6) {
-    showError('新密码至少 6 位')
-    return
-  }
-  const confirmPassword = window.prompt('请再次输入新密码以确认')
-  if (confirmPassword === null) return
-  if (newPassword !== confirmPassword) {
-    showError('两次输入的新密码不一致')
-    return
-  }
-  error.value = ''
+  const result = await promptAction({
+    title: '修改密码',
+    message: '修改成功后，其他设备上的登录会被自动退出。',
+    fields: [
+      {
+        name: 'old_password',
+        label: '当前密码',
+        type: 'password',
+        required: true,
+        requiredMessage: '请输入当前密码',
+        maxlength: 72,
+        placeholder: '输入当前使用的密码',
+      },
+      {
+        name: 'new_password',
+        label: '新密码',
+        type: 'password',
+        required: true,
+        requiredMessage: '请输入新密码',
+        minLength: 6,
+        minMessage: '新密码至少 6 位',
+        maxlength: 72,
+        placeholder: '至少 6 位',
+      },
+      {
+        name: 'confirm_password',
+        label: '确认新密码',
+        type: 'password',
+        required: true,
+        requiredMessage: '请再次输入新密码',
+        maxlength: 72,
+        placeholder: '再次输入新密码',
+      },
+    ],
+    validate: (values) =>
+      values.new_password === values.confirm_password ? null : '两次输入的新密码不一致',
+    confirmText: '确认修改',
+  })
+  if (!result) return
   try {
-    await api.changePassword({ old_password: oldPassword, new_password: newPassword })
-    window.alert('密码修改成功，其他设备已退出登录')
+    await api.changePassword({
+      old_password: result.old_password,
+      new_password: result.new_password,
+    })
+    notify('密码修改成功，其他设备已退出登录')
   } catch (e) {
     if (e.status !== 401) showError(e.message)
   }
@@ -322,19 +365,18 @@ async function onChangePassword() {
 
 async function onDeleteAccount() {
   if (busy.value) return
-  if (
-    !window.confirm(
-      '确定注销当前账号吗？该账号的全部面试记录与自定义 API Key 将被永久删除，且不可恢复。'
-    )
-  ) {
-    return
-  }
-  error.value = ''
+  const ok = await confirmAction({
+    title: '注销当前账号？',
+    message: '该账号的全部面试记录与自定义 API Key 将被永久删除，且不可恢复。',
+    confirmText: '永久注销',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api.deleteAccount()
-    window.alert('账号已注销')
     resetState()
     health.value = null
+    notify('账号已注销')
   } catch (e) {
     if (e.status !== 401) showError(e.message)
   }
@@ -347,7 +389,6 @@ function onUnauthorized() {
 
 async function onOpenLlmSettings() {
   if (busy.value) return
-  error.value = ''
   try {
     llmConfig.value = await api.llmConfig()
     showLlmSettings.value = true
@@ -359,12 +400,13 @@ async function onOpenLlmSettings() {
 async function onSaveLlm(payload) {
   if (llmBusy.value) return
   llmBusy.value = true
-  error.value = ''
   try {
     const info = await api.setLlmConfig(payload)
     applyLlmInfo(info)
     showLlmSettings.value = false
-    if (!info.persisted) {
+    if (info.persisted) {
+      notify('API Key 已保存并立即生效')
+    } else {
       showError('自定义 Key 已在本次运行生效，但未能写入本地配置文件，重启后会失效')
     }
   } catch (e) {
@@ -376,12 +418,18 @@ async function onSaveLlm(payload) {
 
 async function onClearLlm() {
   if (llmBusy.value) return
-  if (!window.confirm('确定清除当前账号保存的 API Key 并恢复默认配置吗？')) return
+  const ok = await confirmAction({
+    title: '清除我的 API Key？',
+    message: '清除后当前账号将回退到服务器默认配置，其他账号不受影响。',
+    confirmText: '清除',
+    tone: 'danger',
+  })
+  if (!ok) return
   llmBusy.value = true
-  error.value = ''
   try {
     applyLlmInfo(await api.clearLlmConfig())
     showLlmSettings.value = false
+    notify('已恢复默认模型配置')
   } catch (e) {
     if (e.status !== 401) showError(e.message)
   } finally {
@@ -409,30 +457,14 @@ onUnmounted(() => {
 
 <template>
   <LoginView v-if="authReady && !user" @authed="onAuthed" />
-  <div v-else-if="user" class="app-shell">
+  <div v-else-if="user" class="app-shell" :class="{ 'sidebar-open': sidebarOpen }">
+    <div class="sidebar-scrim" @click="sidebarOpen = false"></div>
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-logo">面</div>
-        <div>
-          <h1>面试陪练 Agent</h1>
-          <p>AI 模拟面试官 · 逐题评估 · 复盘报告</p>
-        </div>
-      </div>
-
-      <div class="user-bar">
-        <div class="user-avatar">{{ user.username.slice(0, 1).toUpperCase() }}</div>
-        <div class="user-meta">
-          <strong>{{ user.username }}</strong>
-          <span>已登录 · 数据独立隔离</span>
-        </div>
-        <div class="user-actions">
-          <button type="button" class="logout-btn" :disabled="!!busy" @click="onChangePassword">
-            改密
-          </button>
-          <button type="button" class="logout-btn" :disabled="!!busy" @click="onDeleteAccount">
-            注销
-          </button>
-          <button type="button" class="logout-btn" :disabled="!!busy" @click="onLogout">退出</button>
+        <div class="brand-text">
+          <h1>面试陪练</h1>
+          <p>AI 模拟面试官</p>
         </div>
       </div>
 
@@ -450,112 +482,126 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <SessionForm v-if="presets" :presets="presets" :busy="busy === 'create'" @create="onCreate" />
-      <div v-else class="card form muted">正在加载配置…</div>
+      <button type="button" class="btn btn-primary new-session-btn" :disabled="!!busy" @click="onRestart">
+        新建面试
+      </button>
 
-      <SessionList
-        :sessions="sessions"
-        :active-id="currentSession?.id || ''"
-        :total="sessionTotal"
-        :page="sessionPage"
-        :page-size="SESSION_PAGE_SIZE"
-        @open="openSession"
-        @delete="onDelete"
-        @rename="onRename"
-        @search="onSessionSearch"
-        @page="onSessionPage"
-      />
+      <div class="sidebar-scroll">
+        <SessionList
+          :sessions="sessions"
+          :active-id="currentSession?.id || ''"
+          :total="sessionTotal"
+          :page="sessionPage"
+          :page-size="SESSION_PAGE_SIZE"
+          @open="openSession"
+          @delete="onDelete"
+          @rename="onRename"
+          @search="onSessionSearch"
+          @page="onSessionPage"
+        />
+      </div>
+
+      <div class="sidebar-foot">
+        <div class="user-avatar">{{ user.username.slice(0, 1).toUpperCase() }}</div>
+        <div class="user-meta">
+          <strong>{{ user.username }}</strong>
+          <span>数据独立隔离</span>
+        </div>
+        <div class="user-actions">
+          <button type="button" class="logout-btn" :disabled="!!busy" @click="onChangePassword">
+            改密
+          </button>
+          <button type="button" class="logout-btn" :disabled="!!busy" @click="onDeleteAccount">
+            注销
+          </button>
+          <button type="button" class="logout-btn" :disabled="!!busy" @click="onLogout">退出</button>
+        </div>
+      </div>
     </aside>
 
     <main class="main">
-      <div v-if="error" class="error-banner" role="alert">
-        <span>{{ error }}</span>
-        <button type="button" class="icon-btn" aria-label="关闭提示" @click="error = ''">×</button>
-      </div>
-
       <template v-if="detail && currentSession">
-        <header class="chat-header">
-          <div class="chat-title">
-            <h2>{{ currentSession.title }}</h2>
-            <div class="tags">
-              <span>{{ currentSession.level }}</span>
-              <span>{{ currentSession.difficulty }}</span>
-              <span>{{ currentSession.max_questions }} 题</span>
-              <span class="status-tag" :class="currentSession.status">
-                {{ currentSession.status === 'finished' ? '已完成' : '面试中' }}
+        <section class="sheet chat-sheet">
+          <header class="chat-header">
+            <button type="button" class="menu-btn" aria-label="打开侧栏" @click="sidebarOpen = true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M4 7h16M4 12h16M4 17h10" />
+              </svg>
+            </button>
+            <div class="chat-title">
+              <h2>{{ currentSession.title }}</h2>
+              <div class="tags">
+                <span>{{ currentSession.level }}</span>
+                <span>{{ currentSession.difficulty }}</span>
+                <span>{{ currentSession.max_questions }} 题</span>
+                <span class="status-tag" :class="currentSession.status">
+                  {{ currentSession.status === 'finished' ? '已完成' : '面试中' }}
+                </span>
+              </div>
+            </div>
+            <div class="header-actions">
+              <template v-if="status === 'ongoing'">
+                <button type="button" class="btn btn-ghost" :disabled="!!busy" @click="onHint">
+                  提示
+                </button>
+                <button type="button" class="btn btn-ghost" :disabled="!!busy" @click="onSkip">
+                  跳过
+                </button>
+                <button type="button" class="btn btn-ghost danger" :disabled="!!busy" @click="onFinish">
+                  结束面试
+                </button>
+              </template>
+              <button
+                v-else-if="report"
+                type="button"
+                class="btn btn-primary"
+                :disabled="!!busy"
+                @click="showReport = true"
+              >
+                查看复盘报告
+              </button>
+            </div>
+          </header>
+
+          <div v-if="status === 'ongoing'" class="progress-bar">
+            <div class="progress-info">
+              <span class="progress-label">第 {{ detail.progress.current }} / {{ detail.progress.total }} 题</span>
+              <span v-if="detail.progress.followup_count" class="followup-tip">
+                第 {{ detail.progress.followup_count }} 次追问
               </span>
             </div>
+            <div class="progress-track">
+              <div class="progress-fill" :style="{ width: `${progressPercent}%` }"></div>
+            </div>
           </div>
-          <div class="header-actions">
-            <template v-if="status === 'ongoing'">
-              <button type="button" class="btn btn-ghost" :disabled="!!busy" @click="onHint">
-                提示
-              </button>
-              <button type="button" class="btn btn-ghost" :disabled="!!busy" @click="onSkip">
-                跳过
-              </button>
-              <button type="button" class="btn btn-ghost danger" :disabled="!!busy" @click="onFinish">
-                结束面试
-              </button>
-            </template>
-            <button
-              v-else-if="report"
-              type="button"
-              class="btn btn-primary"
-              :disabled="!!busy"
-              @click="showReport = true"
-            >
-              查看复盘报告
-            </button>
-          </div>
-        </header>
 
-        <div v-if="status === 'ongoing'" class="progress-bar">
-          <div class="progress-info">
-            <span>第 {{ detail.progress.current }} / {{ detail.progress.total }} 题</span>
-            <span v-if="detail.progress.followup_count" class="followup-tip">
-              第 {{ detail.progress.followup_count }} 次追问
-            </span>
-          </div>
-          <div class="progress-track">
-            <div class="progress-fill" :style="{ width: `${progressPercent}%` }"></div>
-          </div>
-        </div>
-
-        <ChatPanel
-          v-model:draft="draft"
-          :detail="detail"
-          :busy="busy"
-          :busy-text="busyText"
-          :streaming="streaming"
-          @answer="onAnswer"
-          @open-report="showReport = true"
-        />
+          <ChatPanel
+            v-model:draft="draft"
+            :detail="detail"
+            :busy="busy"
+            :busy-text="busyText"
+            :streaming="streaming"
+            @answer="onAnswer"
+            @open-report="showReport = true"
+          />
+        </section>
       </template>
 
-      <section v-else class="welcome">
-        <div class="welcome-card">
-          <span class="welcome-kicker">INTERVIEW COACH</span>
-          <h2>开始一场沉浸式模拟面试</h2>
-          <p class="welcome-desc">
-            在左侧选择岗位、级别和面试类型，AI 面试官会像真实面试一样逐题提问、根据你的回答追问，
-            并在每题结束后给出评分与参考要点，最后生成一份可复盘的面试报告。
-          </p>
-          <div class="welcome-steps">
-            <div class="welcome-step">
-              <span class="step-no">01</span>
-              <strong>配置面试</strong>
-              <p>选择岗位与难度，可补充简历和 JD 让题目更有针对性</p>
-            </div>
-            <div class="welcome-step">
-              <span class="step-no">02</span>
-              <strong>逐题作答</strong>
-              <p>作答后即时获得五维度评分、亮点不足与参考回答要点</p>
-            </div>
-            <div class="welcome-step">
-              <span class="step-no">03</span>
-              <strong>复盘提升</strong>
-              <p>面试结束后查看综合报告、改进建议与逐题回顾</p>
+      <section v-else class="new-view">
+        <div class="mobile-bar">
+          <button type="button" class="menu-btn" aria-label="打开侧栏" @click="sidebarOpen = true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h10" />
+            </svg>
+          </button>
+          <span>新建面试</span>
+        </div>
+        <SessionForm v-if="presets" :presets="presets" :busy="busy === 'create'" @create="onCreate" />
+        <div v-else class="sheet form-sheet">
+          <div class="sheet-head">
+            <div>
+              <h2>新建面试</h2>
+              <p>正在加载岗位与面试配置…</p>
             </div>
           </div>
         </div>
@@ -586,4 +632,7 @@ onUnmounted(() => {
       <p>正在检查登录状态…</p>
     </div>
   </div>
+
+  <ToastHost />
+  <DialogHost />
 </template>

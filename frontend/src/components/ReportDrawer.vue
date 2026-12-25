@@ -47,7 +47,11 @@ function barClass(value) {
           <h2>面试复盘报告</h2>
           <p class="muted">{{ session.title }}</p>
         </div>
-        <button type="button" class="icon-btn" aria-label="关闭报告" @click="$emit('close')">×</button>
+        <button type="button" class="icon-btn" aria-label="关闭报告" @click="$emit('close')">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M6 6l12 12M18 6 6 18" />
+          </svg>
+        </button>
       </header>
 
       <div class="drawer-body">
@@ -65,6 +69,14 @@ function barClass(value) {
               <span>{{ session.difficulty }}</span>
             </div>
             <p class="hero-summary">{{ report.summary }}</p>
+          </div>
+          <div class="seal-wrap" aria-hidden="true">
+            <div class="seal">
+              <div>
+                <span>已完成</span>
+                <small>面试记录</small>
+              </div>
+            </div>
           </div>
         </section>
 

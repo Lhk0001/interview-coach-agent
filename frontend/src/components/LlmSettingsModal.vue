@@ -67,11 +67,11 @@ const keyPlaceholder = computed(() => {
 
 const sourceLabel = computed(() => {
   if (props.info.source === 'runtime') {
-    return props.info.persisted ? '我的 Key · 账号隔离已保存' : '我的 Key · 仅本次运行'
+    return props.info.persisted ? '我的 Key，已按账号保存' : '我的 Key，仅本次运行'
   }
   if (props.info.source === 'request') return '请求级 Key（API 请求头）'
-  if (props.info.source === 'env') return '服务器默认 · 环境变量 / .env'
-  return '服务器默认 · Mock 模式'
+  if (props.info.source === 'env') return '服务器默认（.env）'
+  return '服务器默认（Mock）'
 })
 
 function applyProvider() {
@@ -128,7 +128,9 @@ function submit() {
           :disabled="busy"
           @click="emit('close')"
         >
-          ×
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M6 6l12 12M18 6 6 18" />
+          </svg>
         </button>
       </div>
 
@@ -137,7 +139,7 @@ function submit() {
           <div class="llm-current-head">
             <span class="mode-badge" :class="info.mode">
               <span class="mode-dot"></span>
-              {{ info.mode === 'mock' ? 'Mock 演示模式' : `已接入模型 · ${info.model}` }}
+              {{ info.mode === 'mock' ? 'Mock 演示模式' : `已接入 ${info.model}` }}
             </span>
             <span class="llm-source-tag">{{ sourceLabel }}</span>
           </div>
@@ -147,7 +149,7 @@ function submit() {
             </template>
             <template v-else>
               当前接口：{{ info.base_url }}
-              <template v-if="info.api_key_masked"> · Key：{{ info.api_key_masked }}</template>
+              <template v-if="info.api_key_masked">，Key：{{ info.api_key_masked }}</template>
             </template>
           </p>
         </div>

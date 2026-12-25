@@ -24,15 +24,15 @@ function barClass(value) {
 <template>
   <div class="eval-card">
     <div class="eval-head">
-      <div class="eval-score" :class="scoreClass">
-        {{ evaluation.score }}<small>分</small>
-      </div>
       <div class="eval-title">
-        <strong>本题评估</strong>
-        <span class="verdict" :class="evaluation.verdict">
-          {{ evaluation.verdict === 'followup' ? '继续追问' : '本题通过' }}
-        </span>
+        <span class="eval-label">本题评分</span>
+        <strong class="eval-score" :class="scoreClass">
+          {{ evaluation.score }}<small>分</small>
+        </strong>
       </div>
+      <span class="verdict" :class="evaluation.verdict">
+        <i></i>{{ evaluation.verdict === 'followup' ? '继续追问' : '本题通过' }}
+      </span>
     </div>
 
     <div class="dims">
