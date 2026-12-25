@@ -21,7 +21,7 @@ mysql:8.0（仅内网，不对外暴露端口）
 ```
 
 - 对外只暴露 **80 / 443**；`app:8100` 与 `mysql:3306` 不对公网开放。
-- 数据持久化在 5 个命名卷：`mysql-data`（数据库）、`app-data`（每用户 API Key 配置）、`app-logs`（日志）、`caddy-data`（证书）、`caddy-config`。
+- 数据持久化在 5 个命名卷：`mysql-data`（数据库）、`app-data`（每用户 API Key 配置 + 简历源文件 `data/resumes`）、`app-logs`（日志）、`caddy-data`（证书）、`caddy-config`。
 - 相关文件：
 
 | 文件 | 作用 |
@@ -108,6 +108,10 @@ vim .env
 | `MYSQL_PASSWORD` | 24 位随机串 | 应用账号 `interview` 的密码；**只用字母数字**，避免 `@ : / ? # %` 破坏连接串 |
 | `COOKIE_SECURE` | `true` | HTTPS 生产必须为 `true`；仅纯 HTTP 临时验证时改 `false` |
 | `LLM_API_KEY` 等 | 可空 | 不填默认 Mock 模式；也可以登录后在页面「我的 Key」按账号配置 |
+| `RESUME_DIR` | `/app/data/resumes` | 简历源文件留存目录（默认已在镜像与编排中指向 `app-data` 卷）；可空串关闭简历上传 |
+| `MAX_RESUME_BYTES` | `5242880` | 单个简历文件上限（字节，默认 5MB） |
+| `MAX_RESUMES_PER_USER` | `10` | 每用户简历份数上限 |
+| `MAX_RESUME_VERSIONS` | `10` | 每份简历版本数上限 |
 
 > 应用连接串由编排自动拼装为 `mysql+pymysql://interview:${MYSQL_PASSWORD}@mysql:3306/interview_coach?charset=utf8mb4`，无需手动填写。
 > `MYSQL_*_PASSWORD` 只在**首次创建 `mysql-data` 数据卷**时写入数据库；之后修改 `.env` 不会自动改库中密码（见「常见问题」）。
@@ -245,7 +249,9 @@ cat backup_2026-12-24.sql | docker compose -f docker-compose.prod.yml exec -T my
   sh -c 'exec mysql -uroot -p"$MYSQL_ROOT_PASSWORD" interview_coach'
 ```
 
-**用户自定义 Key 配置（`app-data` 卷）备份 / 恢复**：
+**用户自定义 Key 配置与简历源文件（`app-data` 卷）备份 / 恢复**：
+
+> `app-data` 卷包含 `users/<user_id>.json`（每用户 API Key 配置）与 `resumes/<user_id>/<resume_id>/...`（简历源文件版本原件）；数据库里的 `resumes` / `resume_versions` 表只存元数据、提取文本与相对路径，**请将数据库备份与 `app-data` 卷备份成对保存**，以便恢复后能下载简历源文件。
 
 ```bash
 # 卷名为「编排 name + 卷名」= interview-coach-prod_app-data

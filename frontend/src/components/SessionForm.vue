@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
 import { AppButton, AppChipGroup, AppSegmented, AppSelect } from '../ui'
+import ResumePicker from './ResumePicker.vue'
 
 const CUSTOM_ROLE = '__custom__'
 
@@ -16,6 +17,7 @@ const level = ref('中级')
 const interviewType = ref('综合面')
 const difficulty = ref('中等')
 const maxQuestions = ref(props.presets.max_questions?.default || 5)
+const resume = ref({ id: '', version: null })
 const resumeText = ref('')
 const jdText = ref('')
 const showExtra = ref(false)
@@ -58,8 +60,10 @@ function submit() {
     interview_type: interviewType.value,
     difficulty: difficulty.value,
     max_questions: maxQuestions.value,
-    resume_text: resumeText.value.trim(),
+    resume_text: resume.value.id ? '' : resumeText.value.trim(),
     jd_text: jdText.value.trim(),
+    resume_id: resume.value.id || '',
+    resume_version: resume.value.id ? resume.value.version || null : null,
   })
 }
 </script>
@@ -139,22 +143,32 @@ function submit() {
       </div>
 
       <div class="form-row">
-        <span class="form-label">简历与 JD</span>
+        <span class="form-label">简历</span>
+        <div class="form-control">
+          <ResumePicker v-model="resume" :disabled="busy" />
+        </div>
+      </div>
+
+      <div class="form-row">
+        <span class="form-label">补充材料</span>
         <div class="form-control">
           <button type="button" class="link-btn" :aria-expanded="showExtra" @click="showExtra = !showExtra">
-            {{ showExtra ? '收起简历 / JD' : '添加简历 / JD（可选）' }}
+            {{ showExtra ? '收起补充材料' : '粘贴简历文本 / 填写岗位 JD（可选）' }}
             <span class="link-caret" :class="{ open: showExtra }">▾</span>
           </button>
           <template v-if="showExtra">
-            <label class="field">
+            <label v-if="!resume.id" class="field">
               <span>简历文本</span>
               <textarea
                 v-model="resumeText"
                 rows="3"
                 maxlength="8000"
-                placeholder="粘贴简历要点，AI 会结合你的经历出题"
+                placeholder="没有简历文件时可直接粘贴要点，AI 会结合你的经历出题"
               ></textarea>
             </label>
+            <p v-else class="form-hint">
+              已选择上方简历，面试官会读取所选版本的提取文本，此处无需再粘贴简历。
+            </p>
             <label class="field">
               <span>岗位 JD</span>
               <textarea

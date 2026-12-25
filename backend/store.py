@@ -10,12 +10,14 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.orm import Session
 
-from . import db
+from . import config, db
 from .models import (
     AuthTokenModel,
     EvaluationModel,
     MessageModel,
     ReportModel,
+    ResumeModel,
+    ResumeVersionModel,
     SessionModel,
     UserModel,
 )
@@ -29,6 +31,9 @@ _SESSION_FIELDS = {
     "max_questions",
     "resume_text",
     "jd_text",
+    "resume_id",
+    "resume_version",
+    "resume_name",
     "status",
     "current_index",
     "followup_count",
@@ -69,6 +74,9 @@ def _session_dict(row: SessionModel) -> Dict[str, Any]:
         "max_questions": int(row.max_questions),
         "resume_text": row.resume_text or "",
         "jd_text": row.jd_text or "",
+        "resume_id": row.resume_id or "",
+        "resume_version": int(row.resume_version) if row.resume_version else None,
+        "resume_name": row.resume_name or "",
         "status": row.status,
         "current_index": int(row.current_index),
         "followup_count": int(row.followup_count),
@@ -198,6 +206,11 @@ def delete_user(user_id: str) -> bool:
         session.execute(delete(EvaluationModel).where(EvaluationModel.session_id.in_(session_ids)))
         session.execute(delete(MessageModel).where(MessageModel.session_id.in_(session_ids)))
         session.execute(delete(SessionModel).where(SessionModel.user_id == user_id))
+        resume_ids = select(ResumeModel.id).where(ResumeModel.user_id == user_id)
+        session.execute(
+            delete(ResumeVersionModel).where(ResumeVersionModel.resume_id.in_(resume_ids))
+        )
+        session.execute(delete(ResumeModel).where(ResumeModel.user_id == user_id))
         session.execute(delete(AuthTokenModel).where(AuthTokenModel.user_id == user_id))
         session.delete(user)
     return True
@@ -277,6 +290,9 @@ def create_session(data: Dict[str, Any], user_id: str) -> Dict[str, Any]:
         max_questions=int(data["max_questions"]),
         resume_text=data.get("resume_text") or "",
         jd_text=data.get("jd_text") or "",
+        resume_id=data.get("resume_id") or None,
+        resume_version=int(data["resume_version"]) if data.get("resume_version") else None,
+        resume_name=data.get("resume_name") or None,
         status=data.get("status") or "created",
         current_index=0,
         followup_count=0,
@@ -493,6 +509,273 @@ def get_report(session_id: str) -> Optional[Dict[str, Any]]:
     with _scope() as session:
         row = session.get(ReportModel, session_id)
         return _report_dict(row) if row else None
+
+
+# ------------------------------ resumes ------------------------------
+
+
+def _version_dict(row: ResumeVersionModel) -> Dict[str, Any]:
+    return {
+        "version": int(row.version),
+        "filename": row.filename,
+        "ext": row.ext,
+        "mime_type": row.mime_type,
+        "size_bytes": int(row.size_bytes),
+        "sha256": row.sha256,
+        "text_chars": int(row.text_chars),
+        "truncated": bool(row.truncated),
+        "created_at": _fmt(row.created_at),
+    }
+
+
+def _resume_dict(row: ResumeModel, versions: List[ResumeVersionModel]) -> Dict[str, Any]:
+    current = next((item for item in versions if item.version == row.current_version), None)
+    latest = versions[-1] if versions else None
+    return {
+        "id": row.id,
+        "name": row.name,
+        "current_version": int(row.current_version),
+        "latest_version": int(latest.version) if latest else 0,
+        "version_count": len(versions),
+        "created_at": _fmt(row.created_at),
+        "updated_at": _fmt(row.updated_at),
+        "current": _version_dict(current) if current else None,
+        "latest": _version_dict(latest) if latest else None,
+    }
+
+
+def _load_versions(session: Session, resume_ids: List[str]) -> Dict[str, List[ResumeVersionModel]]:
+    if not resume_ids:
+        return {}
+    rows = session.scalars(
+        select(ResumeVersionModel)
+        .where(ResumeVersionModel.resume_id.in_(resume_ids))
+        .order_by(ResumeVersionModel.version.asc())
+    ).all()
+    grouped: Dict[str, List[ResumeVersionModel]] = {}
+    for row in rows:
+        grouped.setdefault(row.resume_id, []).append(row)
+    return grouped
+
+
+def list_resumes(user_id: str) -> List[Dict[str, Any]]:
+    """当前用户简历列表（按更新时间倒序），每项带当前版本与最新版概要。"""
+    with _scope() as session:
+        rows = session.scalars(
+            select(ResumeModel)
+            .where(ResumeModel.user_id == user_id)
+            .order_by(ResumeModel.updated_at.desc(), ResumeModel.id.desc())
+        ).all()
+        grouped = _load_versions(session, [row.id for row in rows])
+        items = []
+        for row in rows:
+            versions = grouped.get(row.id, [])
+            item = _resume_dict(row, versions)
+            item["versions"] = [
+                {**_version_dict(ver), "is_current": ver.version == row.current_version}
+                for ver in versions
+            ]
+            items.append(item)
+        return items
+
+
+def get_resume(resume_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+    """简历详情：含全部版本元数据与当前版本的提取文本；他人简历返回 None。"""
+    with _scope() as session:
+        row = session.get(ResumeModel, resume_id)
+        if row is None or row.user_id != user_id:
+            return None
+        versions = _load_versions(session, [resume_id]).get(resume_id, [])
+        result = _resume_dict(row, versions)
+        result["versions"] = [
+            {**_version_dict(item), "is_current": item.version == row.current_version}
+            for item in versions
+        ]
+        current = next((item for item in versions if item.version == row.current_version), None)
+        result["text_content"] = current.text_content if current else ""
+        return result
+
+
+def get_resume_version(
+    resume_id: str, user_id: str, version: int
+) -> Optional[Dict[str, Any]]:
+    """取某份简历的指定版本（含源文件路径与提取文本）；他人 / 不存在返回 None。"""
+    with _scope() as session:
+        row = session.get(ResumeModel, resume_id)
+        if row is None or row.user_id != user_id or int(version) <= 0:
+            return None
+        item = session.scalars(
+            select(ResumeVersionModel).where(
+                ResumeVersionModel.resume_id == resume_id,
+                ResumeVersionModel.version == int(version),
+            )
+        ).first()
+        if item is None:
+            return None
+        return {
+            **_version_dict(item),
+            "resume_id": resume_id,
+            "stored_path": item.stored_path,
+            "text_content": item.text_content or "",
+        }
+
+
+def create_resume(
+    user_id: str,
+    name: str,
+    *,
+    resume_id: str = "",
+    filename: str,
+    ext: str,
+    mime_type: str,
+    size_bytes: int,
+    sha256: str,
+    stored_path: str,
+    text_content: str,
+    truncated: bool,
+) -> Dict[str, Any]:
+    """新建简历（第 1 版）；超出每用户简历数量上限时抛 ValueError。
+
+    ``resume_id`` 由调用方传入（与源文件存储目录一致），缺省时自动生成。
+    """
+    ts = now()
+    resume_id = resume_id or uuid4().hex[:12]
+    with _scope() as session:
+        count = session.scalars(
+            select(func.count()).select_from(ResumeModel).where(ResumeModel.user_id == user_id)
+        ).one()
+        if int(count) >= config.max_resumes_per_user():
+            raise ValueError(
+                f"简历数量已达上限（{config.max_resumes_per_user()} 份），请先删除不用的简历"
+            )
+        session.add(
+            ResumeModel(
+                id=resume_id,
+                user_id=user_id,
+                name=(name or "").strip()[:120] or filename[:120] or "未命名简历",
+                current_version=1,
+                created_at=ts,
+                updated_at=ts,
+            )
+        )
+        session.add(
+            ResumeVersionModel(
+                resume_id=resume_id,
+                version=1,
+                filename=filename[:200],
+                ext=ext,
+                mime_type=mime_type,
+                size_bytes=int(size_bytes),
+                sha256=sha256,
+                stored_path=stored_path,
+                text_content=text_content,
+                text_chars=len(text_content),
+                truncated=bool(truncated),
+                created_at=ts,
+            )
+        )
+    return get_resume(resume_id, user_id)  # type: ignore[return-value]
+
+
+def add_resume_version(
+    resume_id: str,
+    user_id: str,
+    *,
+    version: int,
+    filename: str,
+    ext: str,
+    mime_type: str,
+    size_bytes: int,
+    sha256: str,
+    stored_path: str,
+    text_content: str,
+    truncated: bool,
+) -> Optional[Dict[str, Any]]:
+    """为简历追加新版本并设为当前版本。
+
+    简历不存在 / 非本人返回 None；与最新版内容相同、版本号过期或超出上限抛 ValueError。
+    """
+    with _scope() as session:
+        row = session.get(ResumeModel, resume_id)
+        if row is None or row.user_id != user_id:
+            return None
+        versions = _load_versions(session, [resume_id]).get(resume_id, [])
+        latest = versions[-1] if versions else None
+        if latest is not None and latest.sha256 == sha256:
+            raise ValueError("新版本与最新版本内容相同，无需重复上传")
+        expected = (latest.version + 1) if latest is not None else 1
+        if int(version) != expected:
+            raise ValueError("简历版本已更新，请刷新后重试")
+        if len(versions) >= config.max_resume_versions():
+            raise ValueError(
+                f"该简历最多保留 {config.max_resume_versions()} 个版本，如需继续更新请删除重建"
+            )
+        ts = now()
+        session.add(
+            ResumeVersionModel(
+                resume_id=resume_id,
+                version=int(version),
+                filename=filename[:200],
+                ext=ext,
+                mime_type=mime_type,
+                size_bytes=int(size_bytes),
+                sha256=sha256,
+                stored_path=stored_path,
+                text_content=text_content,
+                text_chars=len(text_content),
+                truncated=bool(truncated),
+                created_at=ts,
+            )
+        )
+        row.current_version = int(version)
+        row.updated_at = ts
+    return get_resume(resume_id, user_id)
+
+
+def set_resume_current_version(
+    resume_id: str, user_id: str, version: int
+) -> Optional[Dict[str, Any]]:
+    """切换简历当前使用的版本；简历不存在返回 None，版本不存在抛 ValueError。"""
+    with _scope() as session:
+        row = session.get(ResumeModel, resume_id)
+        if row is None or row.user_id != user_id:
+            return None
+        exists = session.scalars(
+            select(ResumeVersionModel).where(
+                ResumeVersionModel.resume_id == resume_id,
+                ResumeVersionModel.version == int(version),
+            )
+        ).first()
+        if exists is None:
+            raise ValueError("该简历版本不存在")
+        if row.current_version != int(version):
+            row.current_version = int(version)
+            row.updated_at = now()
+    return get_resume(resume_id, user_id)
+
+
+def rename_resume(resume_id: str, user_id: str, name: str) -> Optional[Dict[str, Any]]:
+    """重命名简历；他人简历返回 None。"""
+    with _scope() as session:
+        row = session.get(ResumeModel, resume_id)
+        if row is None or row.user_id != user_id:
+            return None
+        row.name = name.strip()[:120]
+        row.updated_at = now()
+    return get_resume(resume_id, user_id)
+
+
+def delete_resume(resume_id: str, user_id: str) -> bool:
+    """删除简历及其全部版本记录（源文件由调用方清理）；不存在 / 非本人返回 False。"""
+    with _scope() as session:
+        row = session.get(ResumeModel, resume_id)
+        if row is None or row.user_id != user_id:
+            return False
+        session.execute(
+            delete(ResumeVersionModel).where(ResumeVersionModel.resume_id == resume_id)
+        )
+        session.delete(row)
+    return True
 
 
 # ------------------------------ 聚合读 ------------------------------

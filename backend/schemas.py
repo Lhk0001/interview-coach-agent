@@ -1,6 +1,8 @@
 """HTTP 请求体模型（Pydantic）。"""
 from __future__ import annotations
 
+from typing import Optional
+
 from pydantic import BaseModel, Field
 
 
@@ -12,6 +14,16 @@ class SessionCreate(BaseModel):
     max_questions: int = Field(default=5, ge=3, le=10)
     resume_text: str = Field(default="", max_length=8000)
     jd_text: str = Field(default="", max_length=6000)
+    # 选择已上传简历时传 resume_id（可选指定 version，不传用当前版本）；
+    # 服务端会用该版本提取文本覆盖 resume_text，并记录来源快照。
+    resume_id: str = Field(default="", max_length=32)
+    resume_version: Optional[int] = Field(default=None, ge=1, le=1000)
+
+
+class ResumeRenameIn(BaseModel):
+    """简历重命名请求体。"""
+
+    name: str = Field(min_length=1, max_length=120)
 
 
 class SessionRenameIn(BaseModel):

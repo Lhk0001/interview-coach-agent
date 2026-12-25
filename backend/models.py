@@ -2,9 +2,21 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Optional
 
-from sqlalchemy import JSON, BigInteger, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # 每张表的 MySQL 建表参数
@@ -69,11 +81,65 @@ class SessionModel(Base):
     max_questions: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
     resume_text: Mapped[str] = mapped_column(Text, nullable=False)
     jd_text: Mapped[str] = mapped_column(Text, nullable=False)
+    # 简历来源快照：引用哪份简历的哪个版本（简历删除后仍保留文件名 / 版本号与已提取文本）
+    resume_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    resume_version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    resume_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="created")
     current_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     followup_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class ResumeModel(Base):
+    """候选人简历：一份简历可有多个文件版本，current_version 指明当前使用哪一版。"""
+
+    __tablename__ = "resumes"
+    __table_args__ = MYSQL_TABLE_ARGS
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    current_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class ResumeVersionModel(Base):
+    """简历版本：保留每次上传的源文件（stored_path）与提取后的文本（不可变）。"""
+
+    __tablename__ = "resume_versions"
+    __table_args__ = (
+        UniqueConstraint("resume_id", "version", name="uq_resume_versions_resume_version"),
+        MYSQL_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    resume_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("resumes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    filename: Mapped[str] = mapped_column(String(200), nullable=False)
+    ext: Mapped[str] = mapped_column(String(8), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    stored_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    text_content: Mapped[str] = mapped_column(
+        Text().with_variant(LONGTEXT, "mysql"), nullable=False
+    )
+    text_chars: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class MessageModel(Base):

@@ -70,8 +70,9 @@ App.vue: detail.value = res.detail（整体替换）→ 页面响应式重渲染
 | `config.py` | 集中配置：路径、端口、`DATABASE_URL`、LLM 参数、每用户自定义 Key、日志参数、`COOKIE_SECURE` 与 Mock 判定 | — |
 | `logging_config.py` | 日志系统：根日志器、JSON/文本格式、请求 ID 上下文、uvicorn 日志接入 | `config` |
 | `db.py` | SQLAlchemy 引擎单例、事务上下文、建库建表、旧库兼容迁移、连接错误提示 | `config` `models` |
-| `models.py` | 6 张表的 ORM 定义（InnoDB / utf8mb4 / JSON / 外键级联） | — |
-| `store.py` | 面向业务的字典结构 CRUD：用户 / 登录令牌 / 会话（按 `user_id` 隔离）/ 消息 / 评估 / 报告 | `db` `models` |
+| `models.py` | 8 张表的 ORM 定义（InnoDB / utf8mb4 / JSON / 外键级联） | — |
+| `resumes.py` | 简历文件解析（PDF/DOCX/TXT/MD 提取文本）、源文件按版本原子留存 / 路径越界校验 / 清理 | `config` |
+| `store.py` | 面向业务的字典结构 CRUD：用户 / 登录令牌 / 简历与版本（按 `user_id` 隔离）/ 会话 / 消息 / 评估 / 报告 | `db` `models` |
 | `llm.py` | OpenAI 兼容 Chat Completions 封装、JSON 稳健解析、Mock 降级 | `config` |
 | `prompts.py` | 人设提示词、各环节模板、岗位预设、Mock 题库 | — |
 | `agent.py` | **核心**：面试状态机、追问策略、评估归一化、报告生成与兜底（全部方法按 `user_id` 校验归属） | `store` `prompts` `llm` |
@@ -89,13 +90,15 @@ App.vue: detail.value = res.detail（整体替换）→ 页面响应式重渲染
 - `llm_config_dir()`：用户配置目录，`LLM_CONFIG_DIR` 缺失用 `data/users`，显式空串则关闭持久化（仅内存）；`reset_runtime_llm_cache()` 清空内存缓存但不动文件（测试模拟重启用）。
 - `llm_public_settings(user_id=None)`：对外返回安全字段 `{mode, model, base_url, source, has_api_key, api_key_masked, persisted}`，永不返回明文 Key；`mask_api_key()` 仅保留首 3 位与末 4 位；`is_placeholder_key()` 统一占位符判定。
 - `log_level()` / `log_format()` / `log_file()` / `log_max_bytes()` / `log_backup_count()`：日志参数，非法值回退默认；`LOG_FILE` 缺失用 `logs/app.log`，显式设为空串则关闭文件输出。
+- 简历上传配置：`resume_dir()`（`RESUME_DIR`，默认 `data/resumes`，显式空串关闭简历功能）、`max_resume_bytes()`（默认 5MB，最小 1024）、`max_resumes_per_user()`（默认 10）、`max_resume_versions()`（默认 10）。
 
 ### 2.2 `schemas.py`
 
-- `SessionCreate`：`job_role`(≤50)、`level`、`interview_type`、`difficulty`、`max_questions`(3~10)、`resume_text`(≤8000)、`jd_text`(≤6000)，全部有默认值。
+- `SessionCreate`：`job_role`(≤50)、`level`、`interview_type`、`difficulty`、`max_questions`(3~10)、`resume_text`(≤8000)、`jd_text`(≤6000)、`resume_id`(≤32，默认空)、`resume_version`(可空，1~1000)，全部有默认值。
 - `AnswerIn`：`content`(1~8000)。
 - `AuthIn`：`username`(≤64)、`password`(≤128)，格式规则在路由层用 `security.validate_*` 校验（中文 400）。
 - `LlmConfigIn`：`api_key`、`base_url`、`model`（均可留空，路由层按场景校验）。
+- `ResumeRenameIn`：`name`(1~120)，路由层再校验去空白非空。
 
 长度/范围由 Pydantic 校验，失败 422；业务规则（如岗位不能为空白、弱密码、占位符 Key）放在路由层返回 400。
 
@@ -312,7 +315,21 @@ async def access_log_middleware(request, call_next):
 - 会话接口、预设、LLM 配置全部声明 `CurrentUser = Annotated[dict, Depends(auth.get_current_user)]`；健康检查用 `OptionalUser`。
 - `agent.py` 的所有对外方法都要求 `user_id`：`_require_session` 通过 `store.get_session(session_id, user_id)` 校验归属，他人会话与不存在统一返回 404「会话不存在或无权访问」。
 - `store.list_sessions(user_id)`、`update_session(..., user_id)`、`delete_session(..., user_id)` 全部带用户条件；`sessions.user_id` 为外键并建索引。
-- 旧库兼容：`db._migrate_schema()` 在 `create_all` 后检测旧 `sessions` 缺少 `user_id` 时自动补列 / 索引 / 外键（历史会话 `user_id` 为 NULL，对所有用户不可见）。
+- 旧库兼容：`db._migrate_schema()` 在 `create_all` 后检测旧 `sessions` 缺少 `user_id` 时自动补列 / 索引 / 外键（历史会话 `user_id` 为 NULL，对所有用户不可见）；同一流程用 `_add_column` 补齐 `resume_id` / `resume_version` / `resume_name` 快照列。
+
+### 2.9 `resumes.py`（简历文件解析与留存）
+
+| 函数 | 作用 |
+|---|---|
+| `normalize_filename` / `resolve_ext` | 只取 basename 并清理控制字符；允许 `pdf/docx/txt/md`，旧的 `.doc` 明确抛出 `ResumeError` 提示不支持 |
+| `extract_text(filename, data)` | 按扩展名分派：`_extract_pdf`（`pypdf.PdfReader`，加密或无文字扫描件给明确提示）、`_extract_docx`（标准库 `zipfile` + `ElementTree` 解析 `word/document.xml` 的段落 / 表格 / 内容控件，不引 python-docx）、`_extract_plain`（`utf-8-sig → utf-8 → gb18030` 回退）→ `normalize_text`（统一换行、去控制字符、压缩空行）→ 截断到 `MAX_TEXT_CHARS=20000` |
+| `build_stored_path` / `write_original` | 生成 `f"{user_id}/{resume_id}/v{version}-{sha256[:12]}.{ext}"`；先写同目录临时文件再 `os.replace` 原子落盘，权限 `0600` |
+| `_resolve_stored` / `original_file` / `read_original` | 相对路径 `resolve()` 后校验仍在 `RESUME_DIR` 内（防目录穿越），再读取源文件 |
+| `remove_stored_file` / `remove_resume_files` / `remove_user_files` | 删除单个源文件 / 某份简历目录 / 整个用户目录（忽略不存在） |
+
+- 路由层 `_prepare_resume_upload(file)` 负责：后缀校验 → 分块读取并限制 `MAX_RESUME_BYTES`（超限即中止，避免大文件占内存）→ 提取文本 → 计算 sha256。
+- 失败清理策略：数据库写入失败或超过数量/版本上限时删除刚写入的孤儿文件；简历删除先删数据库记录（级联版本），再按 `resume_id` 删目录；账号注销在 `store.delete_user` 后调用 `remove_user_files`。
+- 会话引用：`POST /api/sessions` 若带 `resume_id`，用 `store.get_resume_version` 校验归属与版本后取 `text_content[:8000]` 覆盖 `resume_text`，并把 `resume_id` / `resume_version` / `resume_name` 存入会话快照；之后删除简历不影响历史会话。
 
 ---
 
@@ -320,13 +337,15 @@ async def access_log_middleware(request, call_next):
 
 数据库固定为 **MySQL 8.0**（InnoDB / utf8mb4）。这一层关注三件事：**连接怎么建、事务怎么管、SQL 怎么写**。
 
-### 3.1 `models.py` —— 六张表
+### 3.1 `models.py` —— 八张表
 
 | 表 | 主键 / 唯一约束 | 关键列 |
 |---|---|---|
 | `users` | PK `id VARCHAR(32)`；UNIQUE `username` | `username VARCHAR(64)`、`password_hash VARCHAR(255)`（scrypt）、`created_at DATETIME` |
 | `auth_tokens` | PK `token_hash VARCHAR(64)` | `user_id`（FK→`users.id` ON DELETE CASCADE，索引）、`expires_at DATETIME`、`created_at DATETIME` |
-| `sessions` | PK `id VARCHAR(32)` | `user_id`（FK→`users.id` CASCADE，索引）、`title/job_role/level/interview_type/difficulty`、`max_questions`、`resume_text TEXT`、`jd_text TEXT`、`status VARCHAR(16)`、`current_index`、`followup_count`、`created_at/updated_at DATETIME` |
+| `resumes` | PK `id VARCHAR(32)`；索引 `user_id` | `user_id`（FK→`users.id` CASCADE）、`name VARCHAR(120)`、`current_version INT`、`created_at/updated_at DATETIME` |
+| `resume_versions` | PK `id BIGINT AUTO_INCREMENT`；UNIQUE `(resume_id, version)` | `resume_id`（FK→`resumes.id` CASCADE，索引）、`version INT`、`filename VARCHAR(255)`、`ext VARCHAR(16)`、`mime_type VARCHAR(100)`、`size_bytes INT`、`sha256 VARCHAR(64)`、`stored_path VARCHAR(255)`、`text_content LONGTEXT`（MySQL 变体）、`text_chars INT`、`truncated BOOL`、`created_at DATETIME` |
+| `sessions` | PK `id VARCHAR(32)` | `user_id`（FK→`users.id` CASCADE，索引）、`title/job_role/level/interview_type/difficulty`、`max_questions`、`resume_text TEXT`、`jd_text TEXT`、`resume_id VARCHAR(32)`、`resume_version INT`、`resume_name VARCHAR(120)`（来源快照，可空）、`status VARCHAR(16)`、`current_index`、`followup_count`、`created_at/updated_at DATETIME` |
 | `messages` | PK `id BIGINT AUTO_INCREMENT` | `session_id`（FK→`sessions.id` ON DELETE CASCADE，索引）、`role`、`msg_type`、`content TEXT`、`question_index`、`created_at` |
 | `evaluations` | PK `id BIGINT AUTO_INCREMENT`；UNIQUE `(session_id, question_index)`（`uq_evaluations_session_question`） | `session_id`（FK CASCADE）、`message_id`、`question/answer TEXT`、`score DOUBLE`、`dimensions/strengths/weaknesses JSON`、`reference_answer TEXT`、`verdict`、`created_at` |
 | `reports` | PK `session_id`（FK CASCADE） | `overall_score`、`summary TEXT`、`dimensions/strengths/weaknesses/suggestions/question_summaries JSON`、`created_at` |
@@ -342,7 +361,7 @@ MYSQL_TABLE_ARGS = {
 ```
 
 - JSON 列用 SQLAlchemy `JSON` 类型，dict/list 自动序列化（`store.py` 不再手工 `json.dumps/loads`）。
-- 外键全部 `ondelete="CASCADE"`：删除会话时由 MySQL 原子级联删除子表；删除用户时级联清除令牌与会话。
+- 外键全部 `ondelete="CASCADE"`：删除会话时由 MySQL 原子级联删除子表；删除用户时级联清除令牌、简历与版本、会话（简历源文件由 `resumes.remove_user_files` 同步清理）。
 - 模型只做结构定义，不定义 `relationship`（本项目查询简单，`store.py` 用显式查询，避免懒加载陷阱）。
 
 ### 3.2 `db.py` —— 引擎与事务
@@ -380,7 +399,7 @@ def session_scope() -> Iterator[Session]:
 - `reset_engine()`：释放引擎，测试和切换配置用。
 - `ensure_database()`：把 URL 的 database 去掉后连服务器执行 `CREATE DATABASE IF NOT EXISTS ... utf8mb4`；账号无 CREATE 权限时静默返回 `False`（由后续 `create_all` 给出错误或用户预先建库）。
 - `init_db(drop_all=False)`：`drop_all`（测试用）+ `create_all` + `_migrate_schema()`；捕获 `OperationalError` 转成带当前（隐藏密码的）连接串和操作提示的 `RuntimeError`。
-- `_migrate_schema()`：旧版 `sessions` 缺少 `user_id` 时自动执行 `ALTER TABLE` 补列、索引、外键（历史会话 `user_id` 为 NULL，对所有用户不可见），日志记录迁移告警。
+- `_migrate_schema()`：旧版 `sessions` 缺少 `user_id` 时自动执行 `ALTER TABLE` 补列、索引、外键（历史会话 `user_id` 为 NULL，对所有用户不可见），日志记录迁移告警；统一用 `_add_column()` 补齐 `resume_id` / `resume_version` / `resume_name`（列已存在或并发添加的 MySQL 1060 错误会被忽略）。
 - `safe_database_url()`：`make_url(...).render_as_string(hide_password=True)`，日志/报错不泄露密码。
 
 ### 3.3 `store.py` —— 业务 CRUD
@@ -400,6 +419,9 @@ def session_scope() -> Iterator[Session]:
 | `save_evaluation` | MySQL 方言 `INSERT ... ON DUPLICATE KEY UPDATE`（`sqlalchemy.dialects.mysql.insert`），同题多轮追问覆盖为最新评估 |
 | `save_report` | `session.merge(ReportModel(...))`（按主键存在即更新） |
 | `get_session_detail(session_id, user_id)` | 先按 `user_id` 校验归属，再聚合 session + messages + evaluations + report + progress 成接口结构 |
+| `list_resumes(user_id)` / `get_resume(resume_id, user_id)` / `get_resume_version(resume_id, user_id, version)` | 简历列表（每份带 `versions` 与 `is_current`）/ 详情（当前版本 `text_content`）/ 指定版本（含 `stored_path` 供下载，接口层剔除） |
+| `create_resume(user_id, name, *, resume_id, ...)` / `add_resume_version(...)` | 新建简历（每用户上限 `MAX_RESUMES_PER_USER`）与新增版本（内容 sha256 重复、版本上限、`expected` 版本号冲突均抛 `ValueError`，路由转 400/409） |
+| `set_resume_current_version` / `rename_resume` / `delete_resume` | 切换当前版本 / 重命名 / 删除（先删 `resume_versions` 再删 `resumes`，路由再删源文件目录） |
 
 **评估 upsert**（同题追答覆盖）：
 
@@ -432,7 +454,7 @@ with _scope() as session:
 ### 4.1 工程入口
 
 - `frontend/vite.config.js`：`server.proxy['/api']` → `process.env.VITE_API_TARGET || 'http://127.0.0.1:8100'`（同源代理使 HttpOnly Cookie 正常携带）。
-- `frontend/src/api.js`：`request(url, options)` 统一 `fetch`，非 2xx 抛带 `status` 的 `Error`；401 时 dispatch `auth:unauthorized` 事件；`api` 对象封装认证、LLM 配置、会话全部接口。
+- `frontend/src/api.js`：`request(url, options)` 统一 `fetch`（`FormData` 时不手动设置 `Content-Type`），非 2xx 抛带 `status` 的 `Error`；401 时 dispatch `auth:unauthorized` 事件；`api` 对象封装认证、LLM 配置、简历（含上传 / 下载地址）与会话全部接口。
 - `frontend/src/main.js`：`createApp(App)` 挂载，依次引入 `ui/tokens.css`（设计变量）与 `style.css`（页面与布局样式）。
 - `frontend/src/ui/`：内部组件库（`AppButton` / `AppSelect` / `AppSegmented` / `AppChipGroup` + `feedback.js` 对话框与 Toast 服务 + `tokens.css` 设计变量），详见 `docs/ui-kit.md`。
 - `frontend/index.html`：挂载点 `#app` + 内联 SVG favicon（无外部资源）。
@@ -485,7 +507,9 @@ async function onAnswer(text) {
 | 组件 | 职责与关键实现 |
 |---|---|
 | `LoginView.vue` | 登录/注册卡片：切换 tab、基础校验（用户名 ≥2、密码 ≥6）、调用 `api.login` / `api.register`，成功后 `emit('authed', user)` |
-| `SessionForm.vue` | 本地表单：岗位预设或自定义、级别、难度、类型 chips、题量步进器（夹在 min/max）、可折叠简历/JD；校验非空岗位后 `emit('create', payload)` |
+| `SessionForm.vue` | 本地表单：岗位预设或自定义、级别、难度、类型 chips、题量步进器（夹在 min/max）、**简历选择行（`ResumePicker`）**、可折叠「补充材料」（JD 与手贴简历；选中已上传简历时隐藏手贴文本框）；校验非空岗位后 `emit('create', payload)`（带 `resume_id` / `resume_version`） |
+| `ResumePicker.vue` | 新建面试的简历选择器：下拉选择已上传简历与版本（`AppSelect`）、上传新简历 / 用当前简历上传新版本、按版本查看提取文本、打开 `ResumeLibraryModal`；`v-model` 为 `{ id, version }` |
+| `ResumeLibraryModal.vue` | 简历库弹窗：每份简历的版本列表（当前版本高亮）、下载源文件、设为当前版本、上传新版本、重命名、删除 |
 | `SessionList.vue` | 渲染历史；点击 `open`；删除按钮 `@click.stop` 后 `delete`；`statusText()` 映射状态文案 |
 | `ChatPanel.vue` | 对话流 + 输入区。`v-model:draft` 透传草稿；`evalByMessage` 以 `message_id` 为键把评估卡挂到回答气泡下；`skip` 居中灰条、`hint` 黄色提示卡；`isInjecting` 时显示三点动画；`watch` 消息数 / busy / 状态 / 会话 id 自动滚底；`Ctrl/Cmd+Enter` 发送；结束态替换输入区为「查看复盘报告」 |
 | `EvalCard.vue` | 分数徽标（≥80 high / ≥60 mid / 其余 low）、verdict 标签、五维度进度条、亮点/不足两栏、`<details>` 参考要点 |
@@ -514,7 +538,7 @@ async function onAnswer(text) {
 
 1. `DATABASE_URL` 指向 `TEST_DATABASE_URL`（默认 `interview_coach_test`）；
 2. `LLM_MODE=mock`、清空 `LLM_API_KEY`；
-3. 日志固定 `LOG_LEVEL=INFO`、`LOG_FORMAT=text`、`LOG_FILE=`（不写文件，测试日志由 pytest caplog 捕获）；`LLM_CONFIG_DIR=` 关闭用户 Key 文件持久化；
+3. 日志固定 `LOG_LEVEL=INFO`、`LOG_FORMAT=text`、`LOG_FILE=`（不写文件，测试日志由 pytest caplog 捕获）；`LLM_CONFIG_DIR=` 关闭用户 Key 文件持久化；`RESUME_DIR` 指向 `tmp_path` 隔离简历源文件；
 4. `config.reset_runtime_llm_cache()` → `db.reset_engine()` → `db.ensure_database()` → `db.init_db(drop_all=True)`（每用例清表重建，隔离数据）；
 5. 提供 `default_user`（直接写库的测试账号）与 `auth_client`（登录后的 TestClient）fixture 供接口测试复用。
 
@@ -527,6 +551,7 @@ async function onAnswer(text) {
 | `tests/test_auth.py` | 未登录 401、注册/登录/登出、Cookie 属性、Bearer、过期令牌、密码哈希、重复注册、多用户会话隔离 |
 | `tests/test_logging.py` | 日志配置解析与非法值回退、JSON/文本格式与异常输出、请求 ID 校验与上下文、幂等初始化、文件日志写入、模型调用指标/失败/脱敏、访问日志、业务日志请求 ID 透传、未捕获异常 500、报告兜底日志 |
 | `tests/test_llm_config.py` | 请求级 Key 优先级/隔离/非法值忽略、请求专属 Agent、全局 Agent 不被污染、每用户自定义 Key 隔离与持久化、留空沿用旧 Key、脱敏与占位符、环境变量 Key 不泄露、日志不含明文 Key、参数校验 400 |
+| `tests/test_resumes.py` | 上传 TXT / PDF / DOCX 提取文本、多版本保留与切换当前、下载源文件、会话引用所选版本（覆盖手贴文本、截断 8000、删除简历后快照保留、版本不存在 404）、用户隔离 404、重命名 / 删除清理文件、校验错误（.doc / 无扩展 / 空文件 / 坏文件 / 超大小）、简历数与版本上限无孤儿文件、未登录 401、注销账号清理简历目录 |
 
 ### 5.3 CI（`.github/workflows/ci.yml`）
 
@@ -536,7 +561,7 @@ async function onAnswer(text) {
 
 ### 5.4 Docker 与 compose
 
-- `Dockerfile` 两阶段：`node:20-alpine` 构建前端 → `python:3.11-slim` 内 `pip install uv` + `uv sync --frozen --no-dev`（把 `.venv/bin` 加入 PATH），创建 `/app/logs` 与 `/app/data/users`，默认 `LOG_LEVEL=INFO`、`LOG_FORMAT=json`、`LOG_FILE=/app/logs/app.log`、`LLM_CONFIG_DIR=/app/data/users`、`COOKIE_SECURE=false`，复制 `backend/` 与 `frontend/dist`，健康检查打 `/api/health`。
+- `Dockerfile` 两阶段：`node:20-alpine` 构建前端 → `python:3.11-slim` 内 `pip install uv` + `uv sync --frozen --no-dev`（把 `.venv/bin` 加入 PATH），创建 `/app/logs`、`/app/data/users`、`/app/data/resumes`，默认 `LOG_LEVEL=INFO`、`LOG_FORMAT=json`、`LOG_FILE=/app/logs/app.log`、`LLM_CONFIG_DIR=/app/data/users`、`RESUME_DIR=/app/data/resumes`、`COOKIE_SECURE=false`，复制 `backend/` 与 `frontend/dist`，健康检查打 `/api/health`。
 - `docker-compose.yml`：`mysql`（8.0，utf8mb4，健康检查，挂载 `mysql-data` 与初始化 SQL，映射 `127.0.0.1:3307:3306`）+ `app`（`depends_on: mysql condition: service_healthy`，`DATABASE_URL` 指向容器内 `mysql:3306`，`LOG_*` / `LLM_CONFIG_DIR` / `COOKIE_SECURE` 可透传环境变量，日志卷 `app-logs:/app/logs`、每用户 Key 配置卷 `app-data:/app/data` 持久化）。
 
 ---

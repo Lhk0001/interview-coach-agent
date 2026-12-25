@@ -17,11 +17,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LOG_FORMAT=json \
     LOG_FILE=/app/logs/app.log \
     LLM_CONFIG_DIR=/app/data/users \
+    RESUME_DIR=/app/data/resumes \
     COOKIE_SECURE=false \
     UV_LINK_MODE=copy \
     PATH="/app/.venv/bin:$PATH"
 WORKDIR /app
-RUN pip install --no-cache-dir uv && mkdir -p /app/logs /app/data/users
+RUN pip install --no-cache-dir uv && mkdir -p /app/logs /app/data/users /app/data/resumes
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev
 COPY backend ./backend

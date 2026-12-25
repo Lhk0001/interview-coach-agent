@@ -826,6 +826,16 @@ textarea:disabled {
   color: var(--pass);
 }
 
+.tags .resume-tag {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-color: var(--pen-line);
+  background: var(--pen-wash);
+  color: var(--pen);
+}
+
 .header-actions {
   display: flex;
   gap: 6px;

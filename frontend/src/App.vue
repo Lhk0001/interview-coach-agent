@@ -538,6 +538,13 @@ onUnmounted(() => {
                 <span class="status-tag" :class="currentSession.status">
                   {{ currentSession.status === 'finished' ? '已完成' : '面试中' }}
                 </span>
+                <span
+                  v-if="currentSession.resume_name"
+                  class="resume-tag"
+                  :title="`本次面试使用的简历：${currentSession.resume_name}（v${currentSession.resume_version}）`"
+                >
+                  简历：{{ currentSession.resume_name }} · v{{ currentSession.resume_version }}
+                </span>
               </div>
             </div>
             <div class="header-actions">

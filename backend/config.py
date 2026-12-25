@@ -44,6 +44,10 @@ DEFAULT_MODEL = "deepseek-chat"
 MOCK_MODEL = "mock-interviewer"
 PLACEHOLDER_KEY_PREFIXES = ("sk-xxx", "your-")
 DEFAULT_LLM_CONFIG_DIR = str(ROOT_DIR / "data" / "users")
+DEFAULT_RESUME_DIR = str(ROOT_DIR / "data" / "resumes")
+DEFAULT_MAX_RESUME_BYTES = 5 * 1024 * 1024
+DEFAULT_MAX_RESUMES_PER_USER = 10
+DEFAULT_MAX_RESUME_VERSIONS = 10
 _BASE_URL_PATTERN = re.compile(r"^https?://[^\s/]+")
 _USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -156,6 +160,33 @@ def auth_rate_limit_per_minute() -> int:
     """登录 / 注册每 IP 每分钟允许的请求数（AUTH_RATE_LIMIT_PER_MINUTE，默认 10；0 关闭）。"""
     load_env()
     return _int_env("AUTH_RATE_LIMIT_PER_MINUTE", 10, 0)
+
+
+def resume_dir() -> str:
+    """简历源文件存储目录（RESUME_DIR；默认 data/resumes，生产挂载在 app-data 卷内）。"""
+    load_env()
+    raw = os.getenv("RESUME_DIR")
+    if raw is None:
+        return DEFAULT_RESUME_DIR
+    return raw.strip()
+
+
+def max_resume_bytes() -> int:
+    """单个简历文件大小上限（字节），默认 5 MB。"""
+    load_env()
+    return _int_env("MAX_RESUME_BYTES", DEFAULT_MAX_RESUME_BYTES, 1024)
+
+
+def max_resumes_per_user() -> int:
+    """每个用户最多保留的简历份数，默认 10。"""
+    load_env()
+    return _int_env("MAX_RESUMES_PER_USER", DEFAULT_MAX_RESUMES_PER_USER, 1)
+
+
+def max_resume_versions() -> int:
+    """每份简历最多保留的历史版本数，默认 10。"""
+    load_env()
+    return _int_env("MAX_RESUME_VERSIONS", DEFAULT_MAX_RESUME_VERSIONS, 1)
 
 
 # ------------------------------ API Key 脱敏 ------------------------------

@@ -47,7 +47,7 @@ def _clean_tables() -> None:
 
 
 @pytest.fixture(autouse=True)
-def isolated_env(monkeypatch):
+def isolated_env(monkeypatch, tmp_path):
     """每个用例：切到测试库 → 确保表结构 → 清空业务表 → Mock 模式 → 关闭文件日志与配置持久化。"""
     monkeypatch.setenv("DATABASE_URL", os.getenv("TEST_DATABASE_URL") or DEFAULT_TEST_DATABASE_URL)
     monkeypatch.setenv("LLM_MODE", "mock")
@@ -56,6 +56,8 @@ def isolated_env(monkeypatch):
     monkeypatch.setenv("LOG_FORMAT", "text")
     monkeypatch.setenv("LOG_FILE", "")
     monkeypatch.setenv("LLM_CONFIG_DIR", "")
+    # 简历源文件写到临时目录，避免污染仓库 data/
+    monkeypatch.setenv("RESUME_DIR", str(tmp_path / "resumes"))
     # 测试不启用登录 / 注册限流（专用用例会单独打开）
     monkeypatch.setenv("AUTH_RATE_LIMIT_PER_MINUTE", "0")
 

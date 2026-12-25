@@ -1,8 +1,8 @@
 async function request(url, options = {}) {
-  const response = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  })
+  // FormData 上传由浏览器自动带 multipart boundary，不能手动设 Content-Type
+  const isForm = typeof FormData !== 'undefined' && options.body instanceof FormData
+  const headers = isForm ? options.headers : { 'Content-Type': 'application/json', ...(options.headers || {}) }
+  const response = await fetch(url, { ...options, headers })
   let data = null
   try {
     data = await response.json()
@@ -118,4 +118,26 @@ export const api = {
   hint: (id) => request(`/api/sessions/${id}/hint`, { method: 'POST' }),
   skip: (id) => request(`/api/sessions/${id}/skip`, { method: 'POST' }),
   finish: (id) => request(`/api/sessions/${id}/finish`, { method: 'POST' }),
+
+  // 简历库：上传源文件（PDF / DOCX / TXT / MD）、查看提取文本、多版本与下载
+  listResumes: () => request('/api/resumes'),
+  getResume: (id) => request(`/api/resumes/${id}`),
+  getResumeVersion: (id, version) => request(`/api/resumes/${id}/versions/${version}`),
+  uploadResume: (file, name = '') => {
+    const form = new FormData()
+    form.append('file', file)
+    if (name) form.append('name', name)
+    return request('/api/resumes', { method: 'POST', body: form })
+  },
+  uploadResumeVersion: (id, file) => {
+    const form = new FormData()
+    form.append('file', file)
+    return request(`/api/resumes/${id}/versions`, { method: 'POST', body: form })
+  },
+  renameResume: (id, name) =>
+    request(`/api/resumes/${id}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
+  deleteResume: (id) => request(`/api/resumes/${id}`, { method: 'DELETE' }),
+  setResumeCurrentVersion: (id, version) =>
+    request(`/api/resumes/${id}/versions/${version}/current`, { method: 'POST' }),
+  resumeDownloadUrl: (id, version) => `/api/resumes/${id}/versions/${version}/download`,
 }

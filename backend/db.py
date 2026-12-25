@@ -101,40 +101,59 @@ def ensure_database() -> bool:
         engine.dispose()
 
 
+def _add_column(engine: Engine, table: str, column: str, ddl: str) -> None:
+    """为旧表补列；并发建表 / 多 worker 同时迁移时容忍「列已存在」。"""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f"ALTER TABLE `{table}` ADD COLUMN {ddl}"))
+        logger.info("数据库表补充列", extra={"table": table, "column": column})
+    except Exception as exc:
+        logger.warning(
+            "数据库表补充列失败（可能已存在）",
+            extra={"table": table, "column": column, "error": f"{type(exc).__name__}: {exc}"},
+        )
+
+
 def _migrate_schema(engine: Engine) -> None:
-    """兼容旧库：sessions 表缺少 user_id 时补充列/索引/外键（历史会话保持不可见）。"""
+    """兼容旧库：补齐 sessions 的历史列（user_id 与简历来源字段），不破坏已有数据。"""
     inspector = inspect(engine)
     if "sessions" not in inspector.get_table_names():
         return
     columns = {column["name"] for column in inspector.get_columns("sessions")}
-    if "user_id" in columns:
-        return
-    logger.warning(
-        "检测到旧版 sessions 表缺少 user_id，执行兼容迁移（历史会话将对所有用户不可见）"
-    )
-    with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE sessions ADD COLUMN user_id VARCHAR(32) NULL"))
-    try:
-        with engine.begin() as conn:
-            conn.execute(text("CREATE INDEX ix_sessions_user_id ON sessions (user_id)"))
-    except Exception as exc:
+    if "user_id" not in columns:
         logger.warning(
-            "创建 sessions.user_id 索引失败",
-            extra={"error": f"{type(exc).__name__}: {exc}"},
+            "检测到旧版 sessions 表缺少 user_id，执行兼容迁移（历史会话将对所有用户不可见）"
         )
-    try:
-        with engine.begin() as conn:
-            conn.execute(
-                text(
-                    "ALTER TABLE sessions ADD CONSTRAINT fk_sessions_user_id "
-                    "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
-                )
+        _add_column(engine, "sessions", "user_id", "user_id VARCHAR(32) NULL")
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("CREATE INDEX ix_sessions_user_id ON sessions (user_id)"))
+        except Exception as exc:
+            logger.warning(
+                "创建 sessions.user_id 索引失败",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
             )
-    except Exception as exc:
-        logger.warning(
-            "创建 sessions.user_id 外键失败",
-            extra={"error": f"{type(exc).__name__}: {exc}"},
-        )
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE sessions ADD CONSTRAINT fk_sessions_user_id "
+                        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+                    )
+                )
+        except Exception as exc:
+            logger.warning(
+                "创建 sessions.user_id 外键失败",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+        columns.add("user_id")
+    for column, ddl in (
+        ("resume_id", "resume_id VARCHAR(32) NULL"),
+        ("resume_version", "resume_version INT NULL"),
+        ("resume_name", "resume_name VARCHAR(200) NULL"),
+    ):
+        if column not in columns:
+            _add_column(engine, "sessions", column, ddl)
 
 
 def _is_table_exists_error(exc: Exception) -> bool:

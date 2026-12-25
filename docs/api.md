@@ -22,9 +22,10 @@
 
 | 状态码 | 含义 |
 |---|---|
-| 400 | 业务/状态错误（岗位为空、回答为空、面试已结束、用户名/密码不合法、自定义 Key/Base URL 非法等） |
+| 400 | 业务/状态错误（岗位为空、回答为空、面试已结束、用户名/密码不合法、自定义 Key/Base URL 非法、简历文件类型/大小超限、简历内容重复或数量/版本超限等） |
 | 401 | 未登录、令牌过期/失效、登录用户名或密码错误 |
-| 404 | 会话不存在、无权访问或已删除 |
+| 404 | 会话 / 简历 / 简历版本不存在、无权访问或已删除 |
+| 409 | 简历新版本号冲突（并发上传同一版本） |
 | 422 | 请求体校验失败（如 `max_questions` 超出 3~10、`content` 为空） |
 | 500 | 服务内部未捕获异常（已记录堆栈日志） |
 | 502 | 大模型调用失败 |
@@ -41,7 +42,16 @@
 | POST | `/api/auth/logout` | 登出（撤销当前令牌并清除 Cookie） | 否 |
 | GET | `/api/auth/me` | 当前登录用户信息 | 是 |
 | POST | `/api/auth/change-password` | 修改当前用户密码（验证旧密码，踢出其他设备） | 是 |
-| DELETE | `/api/auth/account` | 注销账号（级联删除本人全部数据与 Key 配置） | 是 |
+| DELETE | `/api/auth/account` | 注销账号（级联删除本人全部数据、Key 配置与简历源文件） | 是 |
+| GET | `/api/resumes` | 当前用户的简历列表（含各版本与当前版本）与上传限制 | 是 |
+| POST | `/api/resumes` | 上传新简历（`multipart/form-data`：`file` 必填、`name` 可选），提取文本并留存源文件 | 是 |
+| GET | `/api/resumes/{id}` | 简历详情（版本列表 + 当前版本提取文本） | 是 |
+| PATCH | `/api/resumes/{id}` | 重命名简历 | 是 |
+| DELETE | `/api/resumes/{id}` | 删除简历及其全部版本与源文件 | 是 |
+| POST | `/api/resumes/{id}/versions` | 为已有简历上传新版本（`file` 必填），保留历史版本 | 是 |
+| GET | `/api/resumes/{id}/versions/{version}` | 指定版本详情（含提取文本，不含存储路径） | 是 |
+| POST | `/api/resumes/{id}/versions/{version}/current` | 将指定版本设为当前版本 | 是 |
+| GET | `/api/resumes/{id}/versions/{version}/download` | 下载该版本源文件原件（附件） | 是 |
 | GET | `/api/presets` | 面试配置预设与评估维度 | 是 |
 | GET | `/api/llm/config` | 查看当前用户的模型配置（Key 脱敏） | 是 |
 | POST | `/api/llm/config` | 保存当前用户的自定义 API Key / Base URL / 模型（立即生效） | 是 |
@@ -232,9 +242,14 @@
   "difficulty": "中等",
   "max_questions": 5,
   "resume_text": "",
-  "jd_text": ""
+  "jd_text": "",
+  "resume_id": "",
+  "resume_version": null
 }
 ```
+
+- `resume_id` 非空时表示引用当前用户已上传的简历：服务端读取该简历指定版本（`resume_version` 为空则取当前版本，版本不存在返回 `404`）的提取文本，覆盖 `resume_text`（截断 8000 字）并记录 `resume_id` / `resume_version` / `resume_name` 快照；此时请求体里的 `resume_text` 会被忽略。
+- 简历被删除后，历史会话仍保留来源快照与简历文本，不受影响。
 
 返回 `201`，即会话详情结构（见下文）。若真实模型生成开场失败，返回 `502` 且不留下空会话。
 
@@ -253,6 +268,9 @@
     "difficulty": "中等",
     "max_questions": 5,
     "resume_text": "",
+    "resume_id": "",
+    "resume_version": null,
+    "resume_name": "",
     "jd_text": "",
     "status": "ongoing",
     "current_index": 1,
@@ -366,3 +384,74 @@
 ### DELETE /api/sessions/{id}
 
 响应 `{"ok": true}`；不存在时返回 `404`。
+
+## 简历接口
+
+所有简历接口均需登录，且按当前用户隔离：访问他人简历 / 版本统一返回 `404`。
+
+### 上传格式与限制
+
+- 支持扩展名：`.pdf`、`.docx`、`.txt`、`.md`（旧版 `.doc` 明确返回 `400` 提示不支持）
+- 文本提取：PDF 用 `pypdf`（加密或无文字扫描件返回 `400` 并提示）；DOCX 解析段落 / 表格 / 内容控件；TXT/MD 按 `utf-8-sig → utf-8 → gb18030` 解码
+- 提取文本经换行统一与规范化后截断至 `20000` 字（`truncated=true` 表示已截断）
+- 限制（`GET /api/resumes` 的 `limits` 字段返回当前生效值）：单文件字节上限 `MAX_RESUME_BYTES`（默认 5MB）、每用户简历数 `MAX_RESUMES_PER_USER`（默认 10）、每份简历版本数 `MAX_RESUME_VERSIONS`（默认 10）
+- 源文件按版本原样保留在 `RESUME_DIR/<user_id>/<resume_id>/v<版本>-<sha256前12位>.<ext>`；同内容（sha256 相同）重复上传返回 `400`
+
+### GET /api/resumes
+
+```json
+{
+  "resumes": [
+    {
+      "id": "a1b2c3d4e5f6",
+      "name": "后端简历",
+      "current_version": 2,
+      "created_at": "2026-12-23 10:00:00",
+      "updated_at": "2026-12-23 10:05:00",
+      "versions": [
+        { "id": 1, "version": 1, "filename": "简历.pdf", "ext": "pdf", "size_bytes": 12345, "text_chars": 800, "truncated": false, "is_current": false, "created_at": "…" },
+        { "id": 2, "version": 2, "filename": "简历-2026.docx", "ext": "docx", "size_bytes": 15000, "text_chars": 1200, "truncated": false, "is_current": true, "created_at": "…" }
+      ]
+    }
+  ],
+  "limits": {
+    "max_bytes": 5242880,
+    "max_resumes": 10,
+    "max_versions": 10,
+    "max_text_chars": 20000,
+    "extensions": ["pdf", "docx", "txt", "md"]
+  }
+}
+```
+
+### POST /api/resumes
+
+`multipart/form-data`：`file`（必填，简历文件）、`name`（可选，简历名称，默认取文件名）。成功返回 `201 {"resume": <详情>}`，详情含 `versions` 与当前版本的 `text_content`。
+
+### GET /api/resumes/{id}
+
+返回 `{"resume": <详情>}`；版本列表之外附带 `text_content`（当前版本提取文本）、`current_version`、`versions[].is_current`。
+
+### PATCH /api/resumes/{id}
+
+请求体 `{"name": "新名称"}`（1~120 字）；返回 `{"resume": <详情>}`。
+
+### DELETE /api/resumes/{id}
+
+删除简历及其所有版本记录与源文件；返回 `{"ok": true}`。历史会话中记录的来源快照与简历文本保留。
+
+### POST /api/resumes/{id}/versions
+
+`multipart/form-data`：`file`（必填）。为已有简历新增一个版本（版本号递增，不改动当前版本，前端上传后可调用设为当前）；成功返回 `201 {"resume": <详情>}`。内容与已有版本相同、超过版本上限返回 `400`，版本号并发冲突返回 `409`。
+
+### GET /api/resumes/{id}/versions/{version}
+
+返回 `{"version": {...}}`：版本元数据 + `text_content`（不含服务端存储路径）。
+
+### POST /api/resumes/{id}/versions/{version}/current
+
+将该版本设为当前版本（更新 `resumes.current_version`）；返回 `{"resume": <详情>}`。
+
+### GET /api/resumes/{id}/versions/{version}/download
+
+以附件形式下载该版本源文件原件（`Content-Disposition: attachment`，`Cache-Control: private, no-store`，`X-Content-Type-Options: nosniff`）。

@@ -3,23 +3,25 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import logging
+import mimetypes
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Annotated, Any, Callable, Dict, Optional
+from typing import Annotated, Any, Callable, Dict, Optional, Tuple
+from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import auth, config, db, prompts, security, store
+from . import auth, config, db, prompts, resumes, security, store
 from .agent import AgentError, InterviewAgent
 from .llm import build_llm
-from .ratelimit import SlidingWindowLimiter
 from .logging_config import (
     REQUEST_ID_HEADER,
     normalize_request_id,
@@ -27,11 +29,13 @@ from .logging_config import (
     set_request_id,
     setup_logging,
 )
+from .ratelimit import SlidingWindowLimiter
 from .schemas import (
     AnswerIn,
     AuthIn,
     ChangePasswordIn,
     LlmConfigIn,
+    ResumeRenameIn,
     SessionCreate,
     SessionRenameIn,
 )
@@ -303,6 +307,7 @@ def delete_account(response: Response, user: CurrentUser) -> Dict[str, Any]:
     username = user["username"]
     config.clear_runtime_llm_config(user_id)
     store.delete_user(user_id)
+    resumes.remove_user_files(user_id)
     auth.clear_auth_cookie(response)
     logger.info("账号已注销", extra={"user_id": user_id, "username": username})
     return {"ok": True}
@@ -410,6 +415,33 @@ def create_session(payload: SessionCreate, user: CurrentUser) -> Dict[str, Any]:
     data = payload.model_dump()
     data["job_role"] = role
     user_id = user["id"]
+    resume_id = (payload.resume_id or "").strip()
+    if resume_id:
+        resume = store.get_resume(resume_id, user_id)
+        if not resume:
+            raise HTTPException(status_code=404, detail="所选简历不存在或已被删除，请重新选择")
+        version = int(payload.resume_version or resume["current_version"])
+        version_row = store.get_resume_version(resume_id, user_id, version)
+        if not version_row:
+            raise HTTPException(status_code=404, detail="所选简历版本不存在，请重新选择版本")
+        # 以简历该版本的提取文本作为本次面试的简历内容，并记录来源快照
+        data["resume_text"] = (version_row["text_content"] or "")[:8000]
+        data["resume_id"] = resume_id
+        data["resume_version"] = version
+        data["resume_name"] = version_row["filename"]
+        logger.info(
+            "创建会话引用已上传简历",
+            extra={
+                "user_id": user_id,
+                "resume_id": resume_id,
+                "resume_version": version,
+                "resume_text_chars": len(data["resume_text"]),
+            },
+        )
+    else:
+        data["resume_id"] = ""
+        data["resume_version"] = None
+        data["resume_name"] = ""
     return _run(get_request_agent(user_id).create_session, data, user_id=user_id)
 
 
@@ -605,7 +637,294 @@ def finish(session_id: str, user: CurrentUser) -> Dict[str, Any]:
     return _run(get_request_agent(user_id).finish, session_id, user_id=user_id)
 
 
+# ------------------------------ 简历库 ------------------------------
+
+
+def _format_size_limit(limit: int) -> str:
+    if limit >= 1024 * 1024:
+        return f"{limit / (1024 * 1024):g} MB"
+    return f"{max(1, limit // 1024)} KB"
+
+
+async def _prepare_resume_upload(
+    file: UploadFile,
+) -> Tuple[str, bytes, str, str, bool, str]:
+    """校验扩展名与大小、读取上传内容，并在线程池做文本提取。
+
+    返回 ``(规范化文件名, 原始字节, 扩展名, 提取文本, 是否截断, sha256)``；
+    校验 / 解析失败抛 400，读取大小超限同样拒绝。
+    """
+    filename = resumes.normalize_filename(file.filename or "")
+    try:
+        resumes.resolve_ext(filename)
+    except resumes.ResumeError as exc:
+        await file.close()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    limit = config.max_resume_bytes()
+    chunks = bytearray()
+    try:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            chunks.extend(chunk)
+            if len(chunks) > limit:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"简历文件不能超过 {_format_size_limit(limit)}",
+                )
+    finally:
+        await file.close()
+    data = bytes(chunks)
+    if not data:
+        raise HTTPException(status_code=400, detail="文件内容为空，请重新选择文件")
+    try:
+        text, ext, truncated = await run_in_threadpool(resumes.extract_text, filename, data)
+    except resumes.ResumeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    sha256 = hashlib.sha256(data).hexdigest()
+    return filename, data, ext, text, truncated, sha256
+
+
+@app.get("/api/resumes")
+def list_resumes(user: CurrentUser) -> Dict[str, Any]:
+    """当前用户的已上传简历列表（含版本数与当前版本概要）。"""
+    return {
+        "resumes": store.list_resumes(user["id"]),
+        "limits": {
+            "max_bytes": config.max_resume_bytes(),
+            "max_resumes": config.max_resumes_per_user(),
+            "max_versions": config.max_resume_versions(),
+            "max_text_chars": resumes.MAX_TEXT_CHARS,
+            "extensions": list(resumes.ALLOWED_EXTENSIONS),
+        },
+    }
+
+
+@app.post("/api/resumes", status_code=201)
+async def upload_resume(
+    user: CurrentUser,
+    file: Annotated[UploadFile, File()],
+    name: Annotated[str, Form()] = "",
+) -> Dict[str, Any]:
+    """上传简历文件：保留源文件 + 提取文本，作为新简历的第 1 版。"""
+    user_id = user["id"]
+    filename, data, ext, text, truncated, sha256 = await _prepare_resume_upload(file)
+    resume_id = uuid4().hex[:12]
+    stored_path = resumes.build_stored_path(user_id, resume_id, 1, ext, sha256)
+    try:
+        await run_in_threadpool(resumes.write_original, stored_path, data)
+    except resumes.ResumeError as exc:
+        logger.error(
+            "简历源文件保存失败",
+            extra={"user_id": user_id, "resume_id": resume_id, "error": str(exc)},
+        )
+        raise HTTPException(status_code=500, detail="简历文件保存失败，请稍后重试") from exc
+    display_name = (name or "").strip() or filename.rsplit(".", 1)[0] or filename
+    try:
+        detail = await run_in_threadpool(
+            lambda: store.create_resume(
+                user_id,
+                display_name[:120],
+                resume_id=resume_id,
+                filename=filename,
+                ext=ext,
+                mime_type=resumes.mime_for(ext),
+                size_bytes=len(data),
+                sha256=sha256,
+                stored_path=stored_path,
+                text_content=text,
+                truncated=truncated,
+            )
+        )
+    except ValueError as exc:
+        resumes.remove_resume_files(user_id, resume_id)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        resumes.remove_resume_files(user_id, resume_id)
+        logger.exception(
+            "简历入库失败", extra={"user_id": user_id, "resume_id": resume_id}
+        )
+        raise HTTPException(status_code=500, detail="简历保存失败，请稍后重试") from None
+    logger.info(
+        "简历已上传",
+        extra={
+            "user_id": user_id,
+            "resume_id": resume_id,
+            "ext": ext,
+            "size_bytes": len(data),
+            "text_chars": len(text),
+            "truncated": truncated,
+        },
+    )
+    return {"resume": detail}
+
+
+@app.get("/api/resumes/{resume_id}")
+def resume_detail(resume_id: str, user: CurrentUser) -> Dict[str, Any]:
+    """简历详情：全部版本元数据 + 当前版本提取文本。"""
+    detail = store.get_resume(resume_id, user["id"])
+    if not detail:
+        raise HTTPException(status_code=404, detail="简历不存在或已被删除")
+    return {"resume": detail}
+
+
+@app.patch("/api/resumes/{resume_id}")
+def rename_resume(
+    resume_id: str, payload: ResumeRenameIn, user: CurrentUser
+) -> Dict[str, Any]:
+    """重命名简历。"""
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="简历名称不能为空")
+    detail = store.rename_resume(resume_id, user["id"], name)
+    if not detail:
+        raise HTTPException(status_code=404, detail="简历不存在或已被删除")
+    return {"resume": detail}
+
+
+@app.delete("/api/resumes/{resume_id}")
+def delete_resume(resume_id: str, user: CurrentUser) -> Dict[str, Any]:
+    """删除简历及其全部版本源文件（已创建的历史面试不受影响）。"""
+    user_id = user["id"]
+    if not store.delete_resume(resume_id, user_id):
+        raise HTTPException(status_code=404, detail="简历不存在或已被删除")
+    resumes.remove_resume_files(user_id, resume_id)
+    logger.info("简历已删除", extra={"user_id": user_id, "resume_id": resume_id})
+    return {"ok": True}
+
+
+@app.post("/api/resumes/{resume_id}/versions", status_code=201)
+async def upload_resume_version(
+    resume_id: str, user: CurrentUser, file: Annotated[UploadFile, File()]
+) -> Dict[str, Any]:
+    """为已有简历上传新版本（保留旧版本源文件，新版本自动设为当前版本）。"""
+    user_id = user["id"]
+    current = await run_in_threadpool(store.get_resume, resume_id, user_id)
+    if not current:
+        await file.close()
+        raise HTTPException(status_code=404, detail="简历不存在或已被删除")
+    limit = config.max_resume_versions()
+    if int(current["version_count"]) >= limit:
+        await file.close()
+        raise HTTPException(
+            status_code=400,
+            detail=f"该简历最多保留 {limit} 个版本，如需继续更新请删除重建",
+        )
+    version = int(current["latest_version"]) + 1
+    filename, data, ext, text, truncated, sha256 = await _prepare_resume_upload(file)
+    latest = current.get("latest") or {}
+    if latest.get("sha256") == sha256:
+        raise HTTPException(status_code=400, detail="新版本与最新版本内容相同，无需重复上传")
+    stored_path = resumes.build_stored_path(user_id, resume_id, version, ext, sha256)
+    try:
+        await run_in_threadpool(resumes.write_original, stored_path, data)
+    except resumes.ResumeError as exc:
+        logger.error(
+            "简历新版本源文件保存失败",
+            extra={"user_id": user_id, "resume_id": resume_id, "error": str(exc)},
+        )
+        raise HTTPException(status_code=500, detail="简历文件保存失败，请稍后重试") from exc
+    try:
+        detail = await run_in_threadpool(
+            lambda: store.add_resume_version(
+                resume_id,
+                user_id,
+                version=version,
+                filename=filename,
+                ext=ext,
+                mime_type=resumes.mime_for(ext),
+                size_bytes=len(data),
+                sha256=sha256,
+                stored_path=stored_path,
+                text_content=text,
+                truncated=truncated,
+            )
+        )
+    except ValueError as exc:
+        await run_in_threadpool(resumes.remove_stored_file, stored_path)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        await run_in_threadpool(resumes.remove_stored_file, stored_path)
+        logger.exception(
+            "简历新版本入库失败",
+            extra={"user_id": user_id, "resume_id": resume_id, "version": version},
+        )
+        raise HTTPException(status_code=409, detail="简历版本已更新，请刷新后重试") from None
+    if not detail:
+        await run_in_threadpool(resumes.remove_stored_file, stored_path)
+        raise HTTPException(status_code=404, detail="简历不存在或已被删除")
+    logger.info(
+        "简历新版本已上传",
+        extra={
+            "user_id": user_id,
+            "resume_id": resume_id,
+            "version": version,
+            "ext": ext,
+            "size_bytes": len(data),
+            "text_chars": len(text),
+            "truncated": truncated,
+        },
+    )
+    return {"resume": detail}
+
+
+@app.post("/api/resumes/{resume_id}/versions/{version}/current")
+def set_resume_current(resume_id: str, version: int, user: CurrentUser) -> Dict[str, Any]:
+    """把简历的某个历史版本设为当前版本（后续新建面试默认使用它）。"""
+    try:
+        detail = store.set_resume_current_version(resume_id, user["id"], version)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not detail:
+        raise HTTPException(status_code=404, detail="简历不存在或已被删除")
+    logger.info(
+        "已切换简历当前版本",
+        extra={"user_id": user["id"], "resume_id": resume_id, "version": version},
+    )
+    return {"resume": detail}
+
+
+@app.get("/api/resumes/{resume_id}/versions/{version}")
+def resume_version_detail(resume_id: str, version: int, user: CurrentUser) -> Dict[str, Any]:
+    """简历指定版本详情（含该版本提取文本，供新建面试时预览所选版本内容）。"""
+    item = store.get_resume_version(resume_id, user["id"], version)
+    if not item:
+        raise HTTPException(status_code=404, detail="简历或版本不存在")
+    data = {key: value for key, value in item.items() if key != "stored_path"}
+    return {"version": data}
+
+
+@app.get("/api/resumes/{resume_id}/versions/{version}/download")
+def download_resume(resume_id: str, version: int, user: CurrentUser) -> FileResponse:
+    """下载简历某个版本的原始源文件（保留上传时的文件名）。"""
+    item = store.get_resume_version(resume_id, user["id"], version)
+    if not item:
+        raise HTTPException(status_code=404, detail="简历或版本不存在")
+    path = resumes.original_file(item["stored_path"])
+    if path is None:
+        raise HTTPException(status_code=404, detail="简历源文件不存在，可能已被清理")
+    return FileResponse(
+        path,
+        media_type=item["mime_type"],
+        filename=item["filename"],
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
 # ------------------------------ 静态资源 ------------------------------
+
+# Windows 注册表可能把 .js 映射成 text/plain，导致浏览器拒绝执行 ES Module；
+# 显式注册前端静态资源的 MIME 类型，保证 uvicorn 直接托管 frontend/dist 时行为一致。
+for _ext, _mime in (
+    (".js", "text/javascript"),
+    (".mjs", "text/javascript"),
+    (".css", "text/css"),
+    (".svg", "image/svg+xml"),
+    (".json", "application/json"),
+    (".woff2", "font/woff2"),
+):
+    mimetypes.add_type(_mime, _ext)
 
 
 @app.get("/")

@@ -6,6 +6,19 @@
 
 ### Added
 
+- **简历文件上传与版本管理**（`backend/resumes.py`）：
+  - 支持上传 PDF / DOCX / TXT / MD 简历文件（后缀校验，`.doc` 明确提示不支持；TXT/MD 按 `utf-8-sig → utf-8 → gb18030` 解码回退）
+  - 后台同步提取纯文本：PDF 用 `pypdf`（加密/无文字扫描件给出明确提示），DOCX 用标准库 `zipfile` + `xml.etree.ElementTree` 解析段落/表格/内容控件，提取文本规范化并截断到 20000 字，存入 `resume_versions.text_content`
+  - **保留源文件版本**：原始文件按 `<RESUME_DIR>/<user_id>/<resume_id>/v<版本>-<sha256前12位>.<ext>` 原样留存（原子写入、权限 0600、路径越界校验），每份简历支持多个版本（默认上限 10 个版本、每用户 10 份简历，单文件默认 5MB），相同内容（sha256）拒绝重复上传
+  - 新表 `resumes` / `resume_versions`（外键级联、`UNIQUE(resume_id, version)`），`sessions` 新增 `resume_id` / `resume_version` / `resume_name` 快照列
+  - 新增接口：`GET /api/resumes`（含上限配置）、`POST /api/resumes`、`GET/PATCH/DELETE /api/resumes/{id}`、`POST /api/resumes/{id}/versions`、`GET /api/resumes/{id}/versions/{version}`、`POST /api/resumes/{id}/versions/{version}/current`、`GET /api/resumes/{id}/versions/{version}/download`（下载源文件）
+  - 新建面试 `POST /api/sessions` 新增 `resume_id` / `resume_version` 字段：可选用已上传简历（默认当前版本），服务端用该版本文本覆盖 `resume_text`（截断 8000 字）并记录来源快照；简历删除后历史会话仍保留来源与文本
+  - 注销账号时同步清理该用户的简历源文件目录；旧库启动时自动为 `sessions` 补齐新列
+  - 前端：`ResumePicker.vue`（新建面试「简历」行：选择已上传简历与版本、上传新简历/新版本、查看提取文本、打开简历库）、`ResumeLibraryModal.vue`（简历库：版本列表、下载源文件、设为当前版本、重命名、删除、上传新版本）；`SessionForm.vue` 接入简历选择，选中简历时隐藏手贴简历文本框；会话头部显示「简历：文件名 · vN」来源标签；`api.js` 新增简历接口与上传（`FormData`）
+  - 依赖新增 `pypdf>=5.0`、`python-multipart>=0.0.9`
+  - 新增环境变量 `RESUME_DIR`（默认 `data/resumes`，空串关闭简历功能）、`MAX_RESUME_BYTES`（默认 5MB）、`MAX_RESUMES_PER_USER`（默认 10）、`MAX_RESUME_VERSIONS`（默认 10）；Docker / 生产编排默认 `/app/data/resumes` 落在 `app-data` 卷
+  - 启动时为托管前端静态资源显式注册 `.js/.mjs/.css/.svg/.json/.woff2` MIME，避免 Windows 注册表把 `.js` 识别为 `text/plain` 导致 ES Module 加载失败
+  - 测试：新增 `tests/test_resumes.py`（PDF/DOCX/TXT 提取、多版本留存与切换、下载源文件、会话引用所选版本、删除简历后快照保留、用户隔离 404、重命名/删除清理、校验错误、数量与版本上限无孤儿文件、未登录 401、注销清理目录）
 - 登录 / 注册按 IP 限流（默认 10 次/分钟，`AUTH_RATE_LIMIT_PER_MINUTE=0` 关闭；超限返回 429），防止 scrypt 被暴力请求打满 CPU
 - 新增 `scripts/loadtest.py` 压测脚本（`health` / `api` / `stream` 三种模式）
 - 生产编排默认 2 个 uvicorn worker（`APP_WORKERS` 可调）；`.env.production.example` 增加并发与性能可选项
