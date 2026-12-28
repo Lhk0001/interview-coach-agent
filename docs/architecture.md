@@ -13,8 +13,12 @@ FastAPI (backend, 8100)
  ├─ security.py  scrypt 密码哈希校验、随机令牌与 SHA-256
  ├─ schemas.py   请求体模型（Pydantic）
  ├─ resumes.py   简历 / JD 文件解析（PDF/DOCX/TXT/MD 提取文本）、类型校验（kind）、源文件按版本留存 / 读取 / 清理
+ ├─ skills.py    岗位技能包加载与匹配（岗位 / 别名、面试类型策略、级别预期、评分维度权重）
+ ├─ tools.py     Agent 工具层：MCP 工具转 OpenAI tools、tool-calling 循环、失败退避
+ ├─ mcp_server.py 题库 MCP 服务（stdio 子进程：search_questions / get_role_skill）
+ ├─ mcp_client.py MCP stdio 客户端（后台线程持久会话，同步接口）
  ├─ agent.py     InterviewAgent：状态机编排、追问策略、评估与报告（按 user_id 校验归属）
- ├─ prompts.py   面试官人设、出题 / 评估 / 提示 / 报告提示词、Mock 题库
+ ├─ prompts.py   面试官人设、出题 / 评估 / 提示 / 报告提示词（注入岗位技能包）、Mock 题库
  ├─ llm.py       OpenAI 兼容接口封装、JSON 稳健解析、Mock 降级
  ├─ logging_config.py 集中日志：JSON/文本格式、请求 ID、访问日志中间件支撑、轮转文件
  ├─ config.py    集中配置（路径、端口、DATABASE_URL、LLM 参数、每用户 Key、上传限制、日志参数、Cookie 安全）
@@ -38,9 +42,13 @@ FastAPI (backend, 8100)
 | `db.py` | 引擎单例（URL 变化自动重建）、`session_scope` 事务、`ensure_database`、`init_db`、旧库兼容补列（`sessions.user_id`、`resume_*` / `jd_*` 快照列、`resumes.kind`）、错误提示 | 业务 CRUD |
 | `resumes.py` | 资料类型校验（`kind`: `resume` / `jd`）；文件校验与文本提取（PDF `pypdf`、DOCX 标准库 zip/XML、TXT/MD 编码回退）、源文件按 `<user_id>/<resume_id>/v<版本>-<sha256前12位>.<ext>` 原子留存与读取、路径越界防护、按简历/用户清理文件 | HTTP 路由、数据库事务 |
 | `store.py` | 用户与令牌 CRUD；简历 / JD 与版本 CRUD（按 `kind` 列表与计数上限、当前版本切换、重命名、删除、去重校验）；会话 CRUD（`user_id` 归属校验）；消息 / 评估 upsert / 报告保存、聚合查询 | HTTP、LLM 调用 |
-| `agent.py` | 编排一次面试的生命周期（所有方法接收 `user_id`，越权统一 404）；追问次数控制；评估归一化；报告汇总与兜底；业务日志 | HTTP 协议细节 |
-| `llm.py` | 调用 OpenAI 兼容 Chat Completions（`build_llm(user_id)` 按当前请求 / 用户配置构造）；容错解析 JSON；无 Key 时表示 Mock | 提示词内容、状态流转 |
-| `prompts.py` | 系统人设、各环节提示词模板、岗位预设、Mock 题库与模板文案 | 调用模型、读写数据库 |
+| `skills.py` | 加载 `backend/skill_packs/{roles,strategies,question_bank}.json`（进程内缓存）；岗位精确/别名匹配与通用岗位兜底；评分维度权重校验与归一化；拼装【岗位技能包】提示词段落；提供 `/api/presets` 展示数据与启动校验 | 调用模型、读写数据库 |
+| `tools.py` | 把 MCP 工具转为 OpenAI function-calling schema（懒加载 + 失败退避）；tool-calling 循环 `chat_json_with_tools`（最多 `AGENT_TOOL_MAX_ROUNDS` 轮，最后一轮强制不带工具）；工具调用异常回填给模型 | 面试状态流转、MCP 协议细节 |
+| `mcp_client.py` | 后台线程事件循环 + 官方 MCP SDK `stdio_client` 维护每进程一条持久会话；同步 `list_tools` / `call_tool`（超时）；`shutdown()` 回收子进程；异常只影响当次调用 | 工具业务逻辑、提示词 |
+| `mcp_server.py` | 独立 stdio MCP 服务（`python -m backend.mcp_server`）：`search_questions`（岗位 + 关键词检索题库）、`get_role_skill`（查询岗位技能包）；只读、无网络、无数据库 | HTTP 服务、会话状态 |
+| `agent.py` | 编排一次面试的生命周期（所有方法接收 `user_id`，越权统一 404）；追问次数控制；评估归一化（按岗位权重加权）；报告汇总与兜底；开场 / 下一题（真实模型）通过工具循环出题；业务日志 | HTTP 协议细节 |
+| `llm.py` | 调用 OpenAI 兼容 Chat Completions（`build_llm(user_id)` 按当前请求 / 用户配置构造）；`complete()` 支持 `tools` 与 `tool_calls`；容错解析 JSON；无 Key 时表示 Mock | 提示词内容、状态流转 |
+| `prompts.py` | 系统人设、各环节提示词模板（拼接岗位技能包）、岗位预设、Mock 题库（读技能包题库）与模板文案 | 调用模型、读写数据库 |
 | `logging_config.py` | 根日志器初始化、JSON/文本格式化、`request_id` 上下文与过滤器、uvicorn 日志接入 | 业务日志内容 |
 | `main.py` | 暴露 REST 接口；认证/业务路由鉴权；访问日志 / 请求 ID / 请求级 Key 中间件；未捕获异常兜底；`get_request_agent(user_id)` 绑定用户专属 LLM；托管前端构建产物 | 业务逻辑 |
 
@@ -142,16 +150,43 @@ X-LLM-API-Key / X-LLM-Base-URL / X-LLM-Model
 - `config.llm_public_settings(user_id)` 只返回脱敏字段（`has_api_key`、`api_key_masked`、`persisted`），永不返回明文 Key。
 - 每用户持久化：原子写临时文件后 `os.replace`，POSIX `chmod 0600`；`LLM_CONFIG_DIR=` 空串关闭持久化仅内存；文件损坏/Key 无效时告警忽略、不打印内容。
 - 安全：Key 不落库、不落日志明文（访问日志不记录请求头，日志只记录 `api_key_masked` 与 `user_id`）；`data/` 在 `.gitignore` / `.dockerignore` 中，Docker 通过 `app-data` 卷持久化。
-- Mock 行为：按岗位从 `prompts.MOCK_QUESTIONS` 出题；评估按回答长度、数字/层次词规则打分；报告由逐题评估聚合；真实模型失败时开场删会话、评估回滚回答、下一题返回 502、报告本地兜底。
+- Mock 行为：按岗位技能包匹配 `backend/skill_packs/question_bank.json` 出题（`prompts.mock_questions_for`）；评估按回答长度、数字/层次词规则打分后按岗位维度权重加权；报告由逐题评估聚合；真实模型失败时开场删会话、评估回滚回答、下一题返回 502、报告本地兜底。
+
+### 6.1 岗位技能包与 MCP 工具调用
+
+**岗位技能包（`skills.py` + `skill_packs/`）**
+
+- 数据文件：`roles.json`（岗位别名、focus、出题角度、5 维权重合计 100、面试官提示）、`strategies.json`（4 种面试类型策略与追问风格 + 3 个级别预期）、`question_bank.json`（64 道带 `type` / `tags` 的岗位题）。
+- 匹配顺序：岗位精确 → 别名包含（忽略大小写）→ `通用岗位`；面试类型 / 级别未知时回退 `综合面` / `中级`；权重合计不为 100 时按比例归一化。
+- `prompts.build_system_prompt()` 把 `skills.build_prompt_block(...)` 拼入 system prompt，开场 / 出题 / 评估 / 提示 / 报告五个阶段共用；评估提示词额外强调按岗位权重打分；`agent._normalize_evaluation` 在模型未给总分时用岗位权重加权，Mock 评估同样按权重计算综合分。
+- 启动校验 `skills.validate()`：缺文件 / 格式错误会阻止启动；缺岗位、权重不为 100 等问题记 WARNING。
+
+**工具调用（真实模型，`tools.py` + `mcp_client.py` + `mcp_server.py`）**
+
+```
+create_session / _generate_question（真实模型）
+  └─ tools.chat_json_with_tools(llm, messages, ...)
+       ├─ openai_tools()：懒启动 MCP → list_tools() → OpenAI tools schema（缓存；失败退避 60s）
+       ├─ 第 1..N 轮：LLMClient.complete(..., tools=tools)
+       │    ├─ 模型返回 tool_calls → assistant(tool_calls) 入消息 → run_tool_call 经 MCP 执行 → 追加 role=tool 消息
+       │    └─ 模型返回文本 JSON → parse_json 返回
+       └─ 第 N+1 轮：强制不带 tools，要求输出最终 JSON
+```
+
+- `AGENT_TOOLS_ENABLED=0` 或 `AGENT_TOOL_MAX_ROUNDS=0`、MCP 启动失败、工具列表为空时返回空工具列表，退化为普通 `chat_json` 行为；Mock 模式不启用工具。
+- MCP 服务由 `mcp_client.py` 以 `sys.executable -m backend.mcp_server` 子进程运行（每个 uvicorn worker 懒启动 1 个子进程），不监听端口；`MCP_TIMEOUT_SECONDS` 限制启动与单次调用；`lifespan` 关闭时 `mcp_client.shutdown()` 回收子进程。
+- 工具错误回填：`run_tool_call` 捕获异常并返回 `{"error": "..."}` 文本给模型，模型可继续作答；结果超过 4000 字截断。
+- 日志：`backend.tools` 记录「模型请求调用工具」（`tools/round/user_id/session_id/stage`）与「工具调用完成 / 失败」（`tool/result_chars`）；`backend.llm` 记录 `tool_calls/tool_names`；不记录题库/技能返回正文。
 
 ## 7. 测试策略
 
 | 层次 | 位置 | 内容 |
 |---|---|---|
-| 单元测试 | `tests/test_llm.py`、`tests/test_store.py`、`tests/test_logging.py` | JSON 解析、Mock 判定、配置解析、CRUD、评估 upsert、级联删除、按用户会话隔离、日志格式化与脱敏 |
+| 单元测试 | `tests/test_llm.py`、`tests/test_store.py`、`tests/test_logging.py`、`tests/test_skills.py` | JSON 解析、Mock 判定、配置解析、CRUD、评估 upsert、级联删除、按用户会话隔离、日志格式化与脱敏；技能包校验、岗位/别名匹配、提示词注入、岗位权重计分、Mock 出题 |
 | 认证测试 | `tests/test_auth.py` | 未登录 401、注册/登录/登出、Cookie 属性、Bearer、过期令牌、密码哈希、多用户会话隔离 |
 | 流程测试 | `tests/test_agent.py` | Mock 模式完整面试流、追问上限、提示/跳过/提前结束、异常分支、越权 404 |
-| 接口测试 | `tests/test_api.py`、`tests/test_llm_config.py`、`tests/test_resumes.py`、`tests/test_jd_upload.py` | TestClient（已登录）覆盖健康检查、预设、创建/作答/提示/跳过/删除、参数校验、每用户 Key 隔离与持久化、请求头 Key 优先级；简历上传/提取/多版本/下载/会话引用/隔离与上限；JD 上传与按类型列表隔离、会话引用 JD 版本（6000 字截断）、跨类型引用 404、按类型计数上限 |
+| 工具与 MCP 测试 | `tests/test_mcp.py` | 题库检索排序与兜底、MCP 客户端 list_tools / call_tool 往返、OpenAI tools 转换与提示、tool-calling 循环与最后一轮强制无工具、关闭开关 / 工具报错 / MCP 不可用时的降级与退避、真实模型开场走工具调用 |
+| 接口测试 | `tests/test_api.py`、`tests/test_llm_config.py`、`tests/test_resumes.py`、`tests/test_jd_upload.py` | TestClient（已登录）覆盖健康检查、预设（含技能包 focus / 面试类型与级别说明 / tools 状态）、创建/作答/提示/跳过/删除、参数校验、每用户 Key 隔离与持久化、请求头 Key 优先级；简历上传/提取/多版本/下载/会话引用/隔离与上限；JD 上传与按类型列表隔离、会话引用 JD 版本（6000 字截断）、跨类型引用 404、按类型计数上限 |
 | 端到端 | `scripts/smoke_test.py` | 真实启动 Uvicorn，先注册登录再通过 HTTP 走完整流程（CI 中运行） |
 | 前端构建 | `frontend` | `npm run build` 校验 Vue 模板与打包 |
 
@@ -189,7 +224,8 @@ X-LLM-API-Key / X-LLM-Base-URL / X-LLM-Model
 | `main.py` `/api/resumes*` | 上传简历 / JD / 新版本、删除、会话引用简历或 JD | INFO（`user_id/resume_id/kind/resume_version/jd_id/jd_version/ext/size_bytes/text_chars/truncated`）；校验失败 WARNING（不记录正文） |
 | `agent.py` | 创建会话、回答处理、追问强制降级、提示、跳过、提前结束、报告生成 | INFO；`user_id/session_id/question_index/score/verdict/action/source` 等 |
 | `agent.py` | 开场失败/评估失败回滚、报告兜底 | ERROR / WARNING + 堆栈（`source=fallback`） |
-| `llm.py` | 模型调用成功 / 失败 / 空响应 / JSON 解析降级 | INFO 记录 `model/latency_ms/prompt_chars/response_chars/finish_reason/tokens`；失败 ERROR、空响应与解析降级 WARNING |
+| `llm.py` | 模型调用成功 / 失败 / 空响应 / JSON 解析降级 | INFO 记录 `model/latency_ms/prompt_chars/response_chars/tool_calls/tool_names/finish_reason/tokens`；失败 ERROR、空响应与解析降级 WARNING |
+| `tools.py` / `mcp_client.py` | 模型请求工具、工具调用完成 / 失败、MCP 不可用退化 | INFO（`tool/round/user_id/session_id/stage/result_chars`）；失败或退避 WARNING（不记录题目 / 技能正文） |
 | `db.py` | 引擎创建/重建、连接失败、事务回滚、兼容迁移、自动建库失败 | INFO/ERROR/WARNING/DEBUG |
 
 **排查约定**
@@ -200,7 +236,7 @@ X-LLM-API-Key / X-LLM-Base-URL / X-LLM-Model
 ## 9. 扩展点
 
 - **流式输出**：在 `agent.py` 中将 LLM 调用替换为流式 generator，路由改用 `StreamingResponse`（SSE）
-- **RAG 题库**：新增独立服务模块，在 `agent._generate_question` 前注入检索结果（简历文件解析已由 `resumes.py` 完成）
+- **RAG 题库**：已内置 MCP 题库检索工具（`search_questions`，按岗位 + 关键词匹配）；进一步可接入向量检索或远程 MCP 服务（如行业知识 / 企业 JD 库），在 `mcp_client.py` 支持多服务配置
 - **密码重置 / 邮箱验证**：在 `users` 与 `auth_tokens` 基础上增加一次性令牌（`purpose` 字段）与邮件服务
 - **数据库迁移工具**：当前 `create_all` + 轻量旧库兼容迁移，结构复杂后引入 Alembic 版本化迁移
 - **密钥加密存储**：当前每用户 Key 文件为 0600 明文 JSON，可接入 KMS 或应用级信封加密

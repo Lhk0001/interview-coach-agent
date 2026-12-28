@@ -14,6 +14,8 @@
 - **简历文件上传与版本管理**：支持上传 PDF / DOCX / TXT / MD 简历，后台提取文本并注入出题上下文；源文件按版本原样留存（默认每份简历 10 个版本、每用户 10 份、单文件 5MB），可在「简历库」查看版本、下载源文件、设为当前版本、重命名或删除；新建面试可直接选择已上传的简历及版本，会话记录来源快照（删除简历后历史会话仍保留）
 - **岗位 JD 文件上传与版本管理**：与简历共用上传 / 解析 / 多版本 / 简历库能力，按类型（简历 / JD）分别计数与隔离；新建面试可选择已上传的 JD 及版本，服务端取该版本文本作为岗位要求（截断 6000 字）并记录来源快照，会话头部显示来源标签
 - **追问式面试**：每题最多 2 次针对性追问，回答充分则进入下一题
+- **岗位技能包（Skill）**：按岗位提供结构化面试官技能（核心考察能力、出题角度、5 个维度评分权重、面试官提示），并按面试类型（技术面 / 行为面 / 综合面 / 压力面）与级别（初 / 中 / 高级）注入策略；支持岗位别名匹配（如「后端开发工程师」命中 Java 后端技能包），自定义岗位兜底通用岗位；Mock 出题与评分侧重也按技能包生效
+- **工具调用与题库 MCP（Agent Tools）**：真实模型下开场与出题可先调用独立 stdio MCP 服务中的 `search_questions`（岗位 + 关键词检索 64 题题库）与 `get_role_skill`（查询岗位技能包）工具，再输出题目；最多 2 轮工具调用，MCP 不可用 / 工具报错 / 关闭开关时自动退化为普通提示词出题，Mock 模式不拉起子进程
 - **流式输出**：面试官回复以 SSE 流式逐字输出（打字机效果），评估与追问实时呈现
 - **逐题评估**：0~100 分 + 五维度评分 + 亮点 / 不足 / 参考回答要点
 - **复盘报告**：综合得分、维度均分、核心优势、主要短板、改进建议、逐题回顾，支持一键导出 Markdown
@@ -31,7 +33,8 @@
 | 后端 | Python 3.11 · FastAPI · Uvicorn · Pydantic v2 |
 | 数据库 | MySQL 8.0（InnoDB / utf8mb4）· SQLAlchemy 2.0 ORM · PyMySQL |
 | 认证与隔离 | Python 标准库 scrypt 密码哈希 · 随机令牌（库内仅存 SHA-256）· HttpOnly Cookie / Bearer · 按用户 ID 过滤的数据隔离 |
-| 大模型 | OpenAI 兼容接口（DeepSeek / 通义千问 / OpenAI / 本地 Ollama） |
+| 大模型 | OpenAI 兼容接口（DeepSeek / 通义千问 / OpenAI / 本地 Ollama，支持 function calling） |
+| Agent 技能与工具 | 岗位技能包（`backend/skill_packs/*.json` + `skills.py`）· MCP stdio 题库服务（官方 `mcp` SDK，`mcp_server.py` / `mcp_client.py` / `tools.py`） |
 | 前端 | Vue 3（`<script setup>`）· Vite 5 · 原生 CSS |
 | 测试与质量 | pytest · ruff · 端到端冒烟脚本 · GitHub Actions（uv + MySQL service） |
 | 日志 | Python 标准库 logging（text / JSON、请求 ID、轮转文件） |
@@ -45,9 +48,14 @@ interview-coach-agent/
 │   ├── main.py                 # 路由 / 鉴权依赖 / 请求级 Key 中间件 / 错误映射 / 静态托管
 │   ├── auth.py                 # 登录令牌签发与撤销、HttpOnly Cookie、当前用户依赖
 │   ├── resumes.py              # 简历 / JD 文件解析（PDF/DOCX/TXT/MD 提取文本）、源文件按版本留存与清理
+│   ├── skills.py               # 岗位技能包加载与匹配（岗位/面试类型/级别/权重）、提示词片段拼装
+│   ├── skill_packs/            # 技能包数据：roles.json / strategies.json / question_bank.json
+│   ├── tools.py                # Agent 工具层：MCP 工具转 OpenAI schema、tool-calling 循环与降级
+│   ├── mcp_server.py           # 题库 MCP 服务（stdio，独立子进程，工具 search_questions / get_role_skill）
+│   ├── mcp_client.py           # MCP stdio 客户端管理（后台线程持久会话，同步接口 + 超时 + 回收）
 │   ├── security.py             # scrypt 密码哈希校验、随机令牌与哈希
-│   ├── agent.py                # InterviewAgent 状态机编排（所有操作按 user_id 校验归属）
-│   ├── prompts.py              # 人设、提示词模板、预设、Mock 题库
+│   ├── agent.py                # InterviewAgent 状态机编排（所有操作按 user_id 校验归属；出题可走工具循环）
+│   ├── prompts.py              # 人设、提示词模板、预设、Mock 题库（技能包注入 system prompt）
 │   ├── llm.py                  # OpenAI 兼容封装 + JSON 解析
 │   ├── store.py                # 数据读写：用户 / 登录令牌 / 会话 / 消息 / 评估 / 报告（按用户隔离）
 │   ├── db.py                   # SQLAlchemy 引擎、事务、建库建表与旧库兼容迁移
@@ -285,6 +293,9 @@ cd frontend; npm run build
 | `MAX_RESUME_BYTES` | `5242880` | 单个上传文件（简历 / JD）大小上限（字节，最小 1024，默认 5MB） |
 | `MAX_RESUMES_PER_USER` | `10` | 每个用户最多保存的简历份数 / JD 份数（按类型分别计数） |
 | `MAX_RESUME_VERSIONS` | `10` | 每份简历 / JD 最多保留的历史版本数 |
+| `AGENT_TOOLS_ENABLED` | `1` | 真实模型下是否启用题库 MCP 工具调用；设为 `0` / `false` 关闭，退化为纯提示词出题 |
+| `AGENT_TOOL_MAX_ROUNDS` | `2` | 单次出题最多允许的 tool-calling 轮数（`0` 关闭工具，最大 5） |
+| `MCP_TIMEOUT_SECONDS` | `15` | MCP 服务启动与单次工具调用超时（秒） |
 
 ## 日志与可观测性
 
@@ -317,7 +328,7 @@ $env:LOG_FORMAT="json"; $env:LOG_LEVEL="DEBUG"; uv run uvicorn backend.main:app 
 - ~~简历 / JD 文件上传解析（PDF、Word）~~（简历已支持 PDF / DOCX / TXT / MD 上传、提取文本与多版本留存，见上）
 - 语音作答与朗读（Web Speech API）
 - 报告导出 PDF
-- 多面试官人设、题库与 RAG 检索
+- 多面试官人设（风格切换）、题库 RAG 检索增强（当前已完成岗位技能包与 MCP 题库检索，可按面试类型 / 级别进一步细化）
 
 ## 许可证
 

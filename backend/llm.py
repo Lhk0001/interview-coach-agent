@@ -77,27 +77,50 @@ class LLMClient:
         """未配置可用 API Key 时进入 Mock 模式。"""
         return self._client is None
 
-    def chat(
+    def complete(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: int = 1200,
-    ) -> str:
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """调用一次 Chat Completions，返回 ``{"content", "tool_calls"}``（支持 function calling）。
+
+        传入 ``tools`` 时启用工具调用；``tool_calls`` 每项含 ``id / name / arguments``（原始 JSON 字符串）。
+        """
         if self._client is None:
             logger.warning("Mock 模式下调用了大模型接口", extra={"model": self.model})
             raise LLMError("当前为 Mock 模式，未配置大模型 API Key")
         prompt_chars = sum(len(str(item.get("content", ""))) for item in messages)
         start = time.perf_counter()
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
         try:
-            resp = self._client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+            resp = self._client.chat.completions.create(**kwargs)
             latency_ms = round((time.perf_counter() - start) * 1000, 1)
             choice = resp.choices[0] if resp.choices else None
-            content = (choice.message.content or "").strip() if choice else ""
+            message = choice.message if choice else None
+            content = (message.content or "").strip() if message else ""
+            raw_calls = getattr(message, "tool_calls", None) if message else None
+            tool_calls: List[Dict[str, str]] = []
+            for call in raw_calls or []:
+                function = getattr(call, "function", None)
+                if function is None:
+                    continue
+                tool_calls.append(
+                    {
+                        "id": str(getattr(call, "id", "") or ""),
+                        "name": str(getattr(function, "name", "") or ""),
+                        "arguments": str(getattr(function, "arguments", "") or "{}"),
+                    }
+                )
             usage = getattr(resp, "usage", None)
             finish_reason = getattr(choice, "finish_reason", None)
         except Exception as exc:  # openai 的各类异常统一包装
@@ -111,7 +134,7 @@ class LLMClient:
                 },
             )
             raise LLMError(f"大模型调用失败：{exc}") from exc
-        if not content:
+        if not content and not tool_calls:
             logger.warning(
                 "大模型返回空内容",
                 extra={
@@ -128,6 +151,8 @@ class LLMClient:
                 "latency_ms": latency_ms,
                 "prompt_chars": prompt_chars,
                 "response_chars": len(content),
+                "tool_calls": len(tool_calls),
+                "tool_names": ",".join(item["name"] for item in tool_calls) or None,
                 "finish_reason": finish_reason,
                 "prompt_tokens": getattr(usage, "prompt_tokens", None),
                 "completion_tokens": getattr(usage, "completion_tokens", None),
@@ -135,7 +160,18 @@ class LLMClient:
                 "max_tokens": max_tokens,
             },
         )
-        return content
+        return {"content": content, "tool_calls": tool_calls}
+
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.7,
+        max_tokens: int = 1200,
+    ) -> str:
+        reply = self.complete(messages, temperature=temperature, max_tokens=max_tokens)
+        if not reply["content"]:
+            raise LLMError("大模型仅返回工具调用，未返回文本内容")
+        return str(reply["content"])
 
     def chat_json(
         self,

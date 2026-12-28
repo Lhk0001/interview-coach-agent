@@ -52,7 +52,7 @@
 | GET | `/api/resumes/{id}/versions/{version}` | 指定版本详情（含提取文本，不含存储路径） | 是 |
 | POST | `/api/resumes/{id}/versions/{version}/current` | 将指定版本设为当前版本 | 是 |
 | GET | `/api/resumes/{id}/versions/{version}/download` | 下载该版本源文件原件（附件） | 是 |
-| GET | `/api/presets` | 面试配置预设与评估维度 | 是 |
+| GET | `/api/presets` | 面试配置预设、岗位技能包摘要（考察重点 / 面试类型与级别说明）与工具状态 | 是 |
 | GET | `/api/llm/config` | 查看当前用户的模型配置（Key 脱敏） | 是 |
 | POST | `/api/llm/config` | 保存当前用户的自定义 API Key / Base URL / 模型（立即生效） | 是 |
 | DELETE | `/api/llm/config` | 清除当前用户的自定义配置，恢复默认配置 | 是 |
@@ -194,15 +194,29 @@
 
 ```json
 {
-  "roles": [{ "role": "AI应用开发工程师", "desc": "RAG / Agent / 大模型应用落地" }],
+  "roles": [
+    {
+      "role": "AI应用开发工程师",
+      "desc": "RAG / Agent / 大模型应用落地",
+      "focus": ["RAG 检索与生成链路设计", "Agent 编排、工具调用与稳定性", "大模型效果评估与迭代闭环", "推理成本、延迟与线上稳定性"]
+    }
+  ],
   "levels": ["初级", "中级", "高级"],
   "interview_types": ["技术面", "行为面", "综合面", "压力面"],
   "difficulties": ["简单", "中等", "困难"],
   "dimensions": ["专业准确性", "逻辑结构", "实践深度", "表达沟通", "岗位匹配"],
   "max_followups": 2,
-  "max_questions": { "min": 3, "max": 10, "default": 5 }
+  "max_questions": { "min": 3, "max": 10, "default": 5 },
+  "interview_type_guides": { "技术面": "重点考察专业基础、项目实现与问题排查，多问原理、取舍与边界条件。", "行为面": "…", "综合面": "…", "压力面": "…" },
+  "level_guides": { "初级": "…", "中级": "…", "高级": "…" },
+  "tools": { "enabled": true, "max_rounds": 2 }
 }
 ```
+
+- `roles[].focus`：来自岗位技能包（`backend/skill_packs/roles.json`）的考察重点，用于新建面试表单提示；
+- `interview_type_guides` / `level_guides`：面试类型策略与级别预期说明（未知类型 / 级别会回退默认值）；
+- `tools.enabled`：是否启用题库 MCP 工具调用（受 `AGENT_TOOLS_ENABLED` 与 `AGENT_TOOL_MAX_ROUNDS` 控制）；`max_rounds` 为单次出题最多工具调用轮数。
+- 岗位差异由技能包注入提示词，**创建会话与作答接口的请求/响应结构没有变化**；真实模型下开场与出题可能内部调用 MCP 题库工具，不影响接口契约。
 
 ### GET /api/sessions（分页与搜索）
 

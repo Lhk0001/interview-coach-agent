@@ -48,6 +48,9 @@ DEFAULT_RESUME_DIR = str(ROOT_DIR / "data" / "resumes")
 DEFAULT_MAX_RESUME_BYTES = 5 * 1024 * 1024
 DEFAULT_MAX_RESUMES_PER_USER = 10
 DEFAULT_MAX_RESUME_VERSIONS = 10
+DEFAULT_AGENT_TOOLS_ENABLED = True
+DEFAULT_AGENT_TOOL_MAX_ROUNDS = 2
+DEFAULT_MCP_TIMEOUT_SECONDS = 15
 _BASE_URL_PATTERN = re.compile(r"^https?://[^\s/]+")
 _USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -187,6 +190,31 @@ def max_resume_versions() -> int:
     """每份简历 / JD 最多保留的历史版本数，默认 10。"""
     load_env()
     return _int_env("MAX_RESUME_VERSIONS", DEFAULT_MAX_RESUME_VERSIONS, 1)
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def agent_tools_enabled() -> bool:
+    """真实模型是否启用题库 MCP 工具调用（AGENT_TOOLS_ENABLED，默认开启）。"""
+    load_env()
+    return _bool_env("AGENT_TOOLS_ENABLED", DEFAULT_AGENT_TOOLS_ENABLED)
+
+
+def agent_tool_max_rounds() -> int:
+    """单次出题最多允许的 tool-calling 轮数（AGENT_TOOL_MAX_ROUNDS，默认 2，0 关闭工具）。"""
+    load_env()
+    return min(5, _int_env("AGENT_TOOL_MAX_ROUNDS", DEFAULT_AGENT_TOOL_MAX_ROUNDS, 0))
+
+
+def mcp_timeout_seconds() -> int:
+    """MCP 服务启动与单次工具调用超时（MCP_TIMEOUT_SECONDS，默认 15 秒）。"""
+    load_env()
+    return _int_env("MCP_TIMEOUT_SECONDS", DEFAULT_MCP_TIMEOUT_SECONDS, 1)
 
 
 # ------------------------------ API Key 脱敏 ------------------------------

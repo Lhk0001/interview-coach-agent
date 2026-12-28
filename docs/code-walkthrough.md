@@ -40,7 +40,8 @@ Vite dev server (5173) ── /api 代理（vite.config.js） ──▶ FastAPI 
                         ├─ store.py：写 messages / evaluations / reports / sessions（会话按 user_id 过滤）
                         │      └─ db.py：session_scope 事务 + SQLAlchemy 引擎
                         │             └─ models.py：ORM 映射 6 张 MySQL 表
-                        ├─ prompts.py：拼提示词
+                        ├─ prompts.py + skills.py：拼提示词（含【岗位技能包】段落），按岗位权重评分
+                        ├─ tools.py + mcp_client.py：真实模型模式下按需调题库 / 技能包 MCP 工具（失败自动降级）
                         └─ llm.py：调大模型（或 Mock；build_llm(user_id) 使用当前用户/请求头配置）
                                                               │
                      返回 {evaluation, action, detail} ◄───────┘
@@ -63,19 +64,24 @@ App.vue: detail.value = res.detail（整体替换）→ 页面响应式重渲染
 
 | 文件 | 职责 | 依赖 |
 |---|---|---|
-| `main.py` | 路由、认证/业务鉴权依赖、参数校验、错误映射、请求级 Key 中间件、静态资源托管、启动入口 | `auth` `security` `agent` `store` `schemas` `llm` `prompts` `config` |
+| `main.py` | 路由、认证/业务鉴权依赖、参数校验、错误映射、请求级 Key 中间件、静态资源托管、启动入口 | `auth` `security` `agent` `store` `schemas` `llm` `prompts` `skills` `tools` `mcp_client` `config` |
 | `auth.py` | 登录令牌签发与撤销、Cookie/Bearer 读取、`get_current_user` / `get_optional_user` 依赖 | `config` `security` `store` |
 | `security.py` | scrypt 密码哈希与校验、随机令牌、令牌 SHA-256、用户名/密码格式校验 | — |
 | `schemas.py` | 请求体 Pydantic 模型（`SessionCreate`、`AnswerIn`、`AuthIn`、`LlmConfigIn`） | — |
-| `config.py` | 集中配置：路径、端口、`DATABASE_URL`、LLM 参数、每用户自定义 Key、日志参数、`COOKIE_SECURE` 与 Mock 判定 | — |
+| `config.py` | 集中配置：路径、端口、`DATABASE_URL`、LLM 参数、每用户自定义 Key、上传限制、日志参数、工具 / MCP 开关与超时、`COOKIE_SECURE` 与 Mock 判定 | — |
 | `logging_config.py` | 日志系统：根日志器、JSON/文本格式、请求 ID 上下文、uvicorn 日志接入 | `config` |
 | `db.py` | SQLAlchemy 引擎单例、事务上下文、建库建表、旧库兼容迁移、连接错误提示 | `config` `models` |
 | `models.py` | 8 张表的 ORM 定义（InnoDB / utf8mb4 / JSON / 外键级联） | — |
 | `resumes.py` | 简历 / JD 文件解析（PDF/DOCX/TXT/MD 提取文本）、类型校验（`kind`）、源文件按版本原子留存 / 路径越界校验 / 清理 | `config` |
+| `skills.py` | 岗位技能包加载、岗位 / 别名匹配、面试类型与级别策略、维度权重归一化与加权计分、提示词段落拼装、题库读取、启动校验 | — |
+| `skill_packs/` | JSON 数据：`roles.json`（岗位技能包）、`strategies.json`（面试类型 / 级别）、`question_bank.json`（64 题题库） | — |
+| `tools.py` | MCP 工具转 OpenAI function-calling schema（缓存 + 失败退避）、`chat_json_with_tools` 工具循环、工具调用与错误回填 | `config` `mcp_client` `llm` |
+| `mcp_server.py` | 题库 MCP stdio 服务（`search_questions` / `get_role_skill`），独立子进程运行 | `mcp` SDK `skills` |
+| `mcp_client.py` | MCP stdio 客户端：后台线程事件循环 + 持久会话，同步 `list_tools` / `call_tool`、超时与 `shutdown()` | `mcp` SDK `config` |
 | `store.py` | 面向业务的字典结构 CRUD：用户 / 登录令牌 / 简历与 JD 及版本（按 `user_id` 隔离、按 `kind` 分类计数）/ 会话 / 消息 / 评估 / 报告 | `db` `models` |
-| `llm.py` | OpenAI 兼容 Chat Completions 封装、JSON 稳健解析、Mock 降级 | `config` |
-| `prompts.py` | 人设提示词、各环节模板、岗位预设、Mock 题库 | — |
-| `agent.py` | **核心**：面试状态机、追问策略、评估归一化、报告生成与兜底（全部方法按 `user_id` 校验归属） | `store` `prompts` `llm` |
+| `llm.py` | OpenAI 兼容 Chat Completions 封装（`complete()` 支持 `tools` / `tool_calls`）、JSON 稳健解析、Mock 降级 | `config` |
+| `prompts.py` | 人设提示词、各环节模板、岗位预设、Mock 题库（由技能包题库派生，system prompt 注入【岗位技能包】） | `skills` |
+| `agent.py` | **核心**：面试状态机、追问策略、评估归一化（岗位权重加权）、报告生成与兜底、开场 / 下一题（真实模型）走工具循环（全部方法按 `user_id` 校验归属） | `store` `prompts` `skills` `tools` `llm` |
 
 ### 2.1 `config.py`
 
@@ -91,6 +97,7 @@ App.vue: detail.value = res.detail（整体替换）→ 页面响应式重渲染
 - `llm_public_settings(user_id=None)`：对外返回安全字段 `{mode, model, base_url, source, has_api_key, api_key_masked, persisted}`，永不返回明文 Key；`mask_api_key()` 仅保留首 3 位与末 4 位；`is_placeholder_key()` 统一占位符判定。
 - `log_level()` / `log_format()` / `log_file()` / `log_max_bytes()` / `log_backup_count()`：日志参数，非法值回退默认；`LOG_FILE` 缺失用 `logs/app.log`，显式设为空串则关闭文件输出。
 - 上传配置：`resume_dir()`（`RESUME_DIR`，默认 `data/resumes`，显式空串关闭上传功能）、`max_resume_bytes()`（默认 5MB，最小 1024）、`max_resumes_per_user()`（默认 10，简历与 JD 按类型分别计数）、`max_resume_versions()`（默认 10）。
+- 工具配置：`agent_tools_enabled()`（`AGENT_TOOLS_ENABLED`，默认开启）、`agent_tool_max_rounds()`（`AGENT_TOOL_MAX_ROUNDS`，默认 2，`0` 关闭工具，最大 5）、`mcp_timeout_seconds()`（`MCP_TIMEOUT_SECONDS`，默认 15 秒）。
 
 ### 2.2 `schemas.py`
 
@@ -115,12 +122,15 @@ class LLMClient:
     def mock(self) -> bool:
         return self._client is None             # 没有 client 即 Mock 模式
 
+    def complete(self, messages, temperature=0.7, max_tokens=1200, tools=None) -> dict:
+        # 返回 {"content": str, "tool_calls": [{"id","name","arguments"}]}；传 tools 时启用 function calling
     def chat(self, messages, temperature=0.7, max_tokens=1200) -> str: ...
     def chat_json(self, messages, temperature=0.3, max_tokens=1600) -> Dict[str, Any]:
         return parse_json(self.chat(...))
 ```
 
-- `chat()`：统一捕获 openai 异常 → `LLMError`；空内容也算异常。
+- `complete()`：统一捕获 openai 异常 → `LLMError`；空内容且无 `tool_calls` 也算异常；日志多记 `tool_calls` / `tool_names`。
+- `chat()`：基于 `complete()` 的文本快捷方法。
 - `parse_json()`：容忍 ```json 代码块、前后解释文字（截取第一个 `{` 到最后一个 `}`）、要求结果必须是 `dict`。
 - `build_llm(user_id=None)`：读 `config.llm_settings(user_id)` 构造客户端。**全项目只有这里决定真实模型还是 Mock**。
 
@@ -128,14 +138,14 @@ class LLMClient:
 
 三块内容：
 
-1. **业务常量**：`MAX_FOLLOWUPS = 2`、`DIMENSIONS`（专业准确性 / 逻辑结构 / 实践深度 / 表达沟通 / 岗位匹配）、`PRESETS`（8 个岗位）、`LEVELS` / `INTERVIEW_TYPES` / `DIFFICULTIES`。
-2. **Mock 素材**：`MOCK_HINT`、`MOCK_REFERENCE`、`MOCK_FOLLOWUPS`、按岗位分组的 `MOCK_QUESTIONS`、`MOCK_GENERIC`。
+1. **业务常量**：`MAX_FOLLOWUPS = 2`、`DIMENSIONS`（取自 `skills.DIMENSIONS`）、`PRESETS`（8 个岗位）、`LEVELS` / `INTERVIEW_TYPES` / `DIFFICULTIES`。
+2. **Mock 素材**：`MOCK_HINT`、`MOCK_REFERENCE`、`MOCK_FOLLOWUPS`、`MOCK_GENERIC`；`MOCK_QUESTIONS` 由 `backend/skill_packs/question_bank.json` 按岗位派生，`mock_questions_for(job_role)` 支持别名匹配并兜底通用岗位。
 3. **提示词构造器**（全部返回 `messages` 列表：system + user）：
    - `_profile_block()`：拼面试信息（岗位/级别/类型/难度/题量/简历节选 1500 字/JD 节选 1200 字）。
-   - `build_system_prompt()`：面试官人设 + 七条准则（一次只问一个问题、结合简历/JD、不替候选人回答、不暴露评分规则、只输出 JSON 等）。
-   - `build_start_messages()`：生成 `{opening, first_question}`。
-   - `build_next_question_messages()`：带对话记录、已问题目、上一题不足 → `{question}`。
-   - `build_eval_messages()`：评分锚点、剩余追问次数、判定规则 → `{score, dimensions, strengths, weaknesses, reference_answer, verdict, followup_question}`。
+   - `build_system_prompt()`：面试官人设 + 七条准则 + `skills.build_prompt_block()` 生成的【岗位技能包】段落（核心考察能力、出题角度、维度权重、面试类型策略、级别预期、面试官提示）。
+   - `build_start_messages(session, tool_hint="")`：生成 `{opening, first_question}`；有可用 MCP 工具时在 user 消息末尾附带工具提示。
+   - `build_next_question_messages(..., tool_hint="")`：带对话记录、已问题目、上一题不足 → `{question}`。
+   - `build_eval_messages()`：评分锚点、岗位评分侧重（按权重打分）、剩余追问次数、判定规则 → `{score, dimensions, strengths, weaknesses, reference_answer, verdict, followup_question}`。
    - `build_hint_messages()`：2~3 条思路提示（不给答案）→ `{hint}`。
    - `build_report_messages()`：带完整对话与逐题评估汇总 → `{summary, strengths, weaknesses, suggestions, question_summaries}`。
 
@@ -154,7 +164,7 @@ class LLMClient:
 **`create_session(payload)`**
 
 1. 先建会话（`created`）；
-2. Mock → `_mock_start()`；真实模型 → `chat_json(build_start_messages)` 取 `opening`、`first_question`；
+2. Mock → `_mock_start()`；真实模型 → `tools.chat_json_with_tools(self.llm, build_start_messages(session, tool_hint=tools.prompt_hint()), ...)` 取 `opening`、`first_question`（模型可先调用题库 / 技能 MCP 工具，再输出 JSON）；
 3. 失败回滚：`LLMError` → `store.delete_session(sid)` 后抛 502，不留空会话；
 4. 写 `opening`（question_index=0）与 `question`（question_index=1）消息，更新 `status="ongoing"`、`current_index=1`，返回 detail。
 
@@ -192,9 +202,9 @@ else:
 关键内部函数：
 
 - `_question_block()`：用 `question_index == 当前题号` 且类型为 `question/followup/answer` 圈出「一道题的完整上下文」；`_qa_text()` 再拼成「面试官：… / 候选人：…」。
-- `_normalize_evaluation()`：分数裁剪 0~100、缺失维度用总分补、列表字段容错、`verdict` 只认 `followup`。
-- `_mock_evaluation()`：纯规则评分——长度 <12 字给 35 分；否则 `55 + min(24, 长度/6) + 数字(+5) + 层次词(+4)`，有追问 +3，上限 95；五个维度加固定偏移；短答或「长但无数据」且还有追问额度时触发 followup。
-- `_generate_question()`：Mock 按岗位题库取题；真实模型取最近 6000 字对话 + 已问题目 + 上一题不足。
+- `_normalize_evaluation(data, weights=None)`：分数裁剪 0~100、缺失维度用总分补（模型未给 `score` 且传入岗位权重时按权重加权）、列表字段容错、`verdict` 只认 `followup`。
+- `_mock_evaluation()`：纯规则评分——长度 <12 字给 35 分；否则 `55 + min(24, 长度/6) + 数字(+5) + 层次词(+4)`，有追问 +3，上限 95；五个维度加固定偏移后按岗位技能包权重计算加权综合分；短答或「长但无数据」且还有追问额度时触发 followup。
+- `_generate_question()`：Mock 用 `prompts.mock_questions_for(job_role)` 按岗位技能包别名匹配题库；真实模型取最近 6000 字对话 + 已问题目 + 上一题不足，经 `tools.chat_json_with_tools`（带工具提示与题库检索）生成下一题。
 - `hint()`：仅 `ongoing` 可用，提示以 `system/hint` 消息入库（挂当前题号）。
 - `skip_question()`：写 `system/skip` 消息（不产生评估），后续逻辑同 `answer` 的换题/结束分支。
 - `finish()`：幂等——已结束且已有报告直接返回。
@@ -331,6 +341,55 @@ async def access_log_middleware(request, call_next):
 - 类型区分：`resumes.validate_kind(kind)` 校验 `resume` / `jd`（非法抛 `ResumeError`，路由转 400），`kind_label(kind)` 给出中文称呼；存储目录与表结构不变，仍按 `resume_id` 组织。
 - 失败清理策略：数据库写入失败或超过数量/版本上限时删除刚写入的孤儿文件；文档删除先删数据库记录（级联版本），再按 `resume_id` 删目录；账号注销在 `store.delete_user` 后调用 `remove_user_files`。
 - 会话引用：`POST /api/sessions` 若带 `resume_id` / `jd_id`，分别用 `store.get_resume_version` 校验归属、类型（与所选类型不符按不存在返回 404）与版本后取文本：简历取 `text_content[:8000]` 覆盖 `resume_text` 并写 `resume_id` / `resume_version` / `resume_name` 快照；JD 取 `text_content[:6000]` 覆盖 `jd_text` 并写 `jd_id` / `jd_version` / `jd_name` 快照；之后删除简历 / JD 不影响历史会话。
+
+### 2.10 `skills.py` + `skill_packs/`（岗位技能包）
+
+纯 JSON 数据驱动，不依赖数据库与第三方包；三个数据文件都放在 `backend/skill_packs/`（随 `backend` 目录一起打包进镜像）：
+
+| 文件 | 内容 |
+|---|---|
+| `roles.json` | `roles` 列表：8 个预设岗位 + `通用岗位`；每项含 `name`、`aliases`、`focus`（核心考察能力）、`question_angles`（建议出题角度）、`weights`（5 维权重，合计 100）、`tips`（面试官提示） |
+| `strategies.json` | `interview_types`（技术面 / 行为面 / 综合面 / 压力面，各含 `guidance` 与 `followup_style`）与 `levels`（初级 / 中级 / 高级预期） |
+| `question_bank.json` | `questions` 列表（64 题）：`{id, role, type, tags, question}`，Mock 题库与 MCP `search_questions` 共用同一份数据 |
+
+模块内部：
+
+- `SkillConfigError(RuntimeError)`：数据文件缺失 / 格式错误 / 权重非法时抛出，`main.lifespan` 捕获后退出发起失败。
+- `_load_json(name)`：线程安全（`threading.Lock`）读取 + 模块级缓存；`reset_cache()` 供测试与重载使用。
+- `roles()` / `strategies()` / `question_bank()`：返回缓存后的原始数据。
+- `match_role(job_role) -> (name, pack)`：**精确名称 → 别名包含（忽略大小写）→ `通用岗位`**；`match_interview_type` / `match_level` 在未知时回退 `综合面` / `中级`。
+- `dimension_weights(job_role)`：取岗位 `weights` 并按 `DIMENSIONS` 顺序输出；权重合计不为 100 时按比例归一化；`weighted_score(dims, weights)`：按权重加权求和（缺维度按 0 计，全部缺失返回 `None`）。
+- `resolve(job_role, interview_type, level)`：一次性解析出 `{role_name, role_matched, focus, question_angles, tips, weights, interview_type, type_guidance, followup_style, level, level_expectation}`。
+- `build_prompt_block(...)`：拼成 system prompt 里的【岗位技能包】段落（匹配岗位方向、核心考察能力、建议出题角度、评分维度权重、面试类型策略、追问风格、候选人级别预期、面试官提示）。
+- `mock_questions(job_role)`：按岗位（别名匹配、兜底通用岗位）返回题干列表，`prompts` 的 Mock 题库与 `mock_questions_for()` 基于它。
+- `validate() -> List[str]`：启动校验（数据文件可解析、5 维权重齐全且合计为正、岗位 `focus` 非空等），返回问题列表；`main.lifespan` 中问题记为 WARNING，`SkillConfigError` 记 critical 并抛出。
+
+### 2.11 `tools.py`（MCP 工具循环）
+
+| 函数 | 作用 |
+|---|---|
+| `openai_tools()` | 把 `mcp_client.get_client().list_tools()` 转成 OpenAI `tools` schema（结果缓存；启动失败 / 列表为空时返回 `[]`，并进入 `MCP_BACKOFF_SECONDS=60` 秒退避，期间不再重试拉起子进程）；`reset_cache()` 清空缓存 |
+| `prompt_hint()` | 有可用工具时生成一段提示词（告诉模型可以先用题库 / 技能包工具再出题），无工具返回空串；`prompts` 会把它附在 user 消息末尾 |
+| `run_tool_call(name, arguments, log_extra)` | 执行单个工具调用，成功返回文本结果；异常捕获后返回 `{"error": ...}` JSON 文本回填给模型（不中断流程）；结果超过 `MAX_TOOL_RESULT_CHARS=4000` 截断；日志记 `工具调用完成` / `工具调用失败，已回填错误给模型` |
+| `chat_json_with_tools(llm, messages, *, temperature, max_tokens, log_extra)` | 工具循环：最多 `max_rounds + 1` 轮，前 `max_rounds` 轮传 `tools`，最后一轮强制不传；模型返回 `tool_calls` 时按 `assistant`（带 `tool_calls`）+ 每个 `role=tool`（`tool_call_id`）追加消息继续；返回最终文本 `parse_json`；轮次耗尽抛 `LLMError`。`AGENT_TOOLS_ENABLED=0`、`max_rounds=0`、工具不可用、或 `llm` 没有 `complete()` 方法时回退到 `llm.chat_json(...)` |
+
+### 2.12 `mcp_client.py` / `mcp_server.py`（MCP 服务与客户端）
+
+**`mcp_server.py`（独立子进程，stdio 传输，不监听端口）**
+
+- `mcp = FastMCP("interview-question-bank")`（官方 `mcp` SDK 1.x）。
+- `@mcp.tool() search_questions(job_role, query="", limit=3)`：先取该岗位题库池，再按关键词命中数 + 完整匹配加分排序，`limit` 夹在 1~8；返回 JSON `{"job_role","query","total","questions":[{id,role,type,tags,question}]}`；无关键词按题库顺序返回。
+- `@mcp.tool() get_role_skill(job_role)`：返回 `{"job_role","role_name","role_matched","focus","question_angles","weights","tips"}`。
+- `__main__` 中 `mcp.run(transport="stdio")`，由客户端以 `python -m backend.mcp_server`（`sys.executable`、`cwd=ROOT_DIR`）拉起。
+
+**`mcp_client.py`（同步封装）**
+
+- `McpError`；`McpToolClient` 懒启动：`_ensure_started()` 起后台线程并在 `_ready` 上等待 `MCP_TIMEOUT_SECONDS`。
+- `_thread_main()` 新建独立 `asyncio` 事件循环执行 `_serve()`：`StdioServerParameters` → `stdio_client(params, errlog=devnull)` → `ClientSession(..., read_timeout_seconds=timedelta(seconds=timeout))` → `session.initialize()`；随后循环消费请求队列（`_LIST_TOOLS` 或工具调用），结果写回 `concurrent.futures.Future`；失败时 `_fail_pending()` 让所有等待方立即报错。
+- `list_tools()` 统一返回 `{name, description, input_schema}`（兼容 `inputSchema`）；`call_tool(name, arguments)` 拼接文本内容，工具标记 `is_error` 时抛 `McpError`；同步调用方用 `loop.call_soon_threadsafe` 投递请求，再 `Future.result(timeout)` 等待。
+- `shutdown()` 投递 `_SENTINEL`、`join` 线程回收子进程；全局 `get_client()` 单例与 `shutdown()` 由 `main.lifespan` 的 `finally` 调用。
+
+> 降级链路：`AGENT_TOOLS_ENABLED=0` / `AGENT_TOOL_MAX_ROUNDS=0` → 不启动子进程、直接 `chat_json`；真实模型路径下 MCP 启动失败或超时 → WARNING「MCP 工具不可用，暂时退化为无工具模式」并退避 60 秒；Mock 模式不拉起 MCP。日志速查：`模型请求调用工具`（`round/tools`）、`工具调用完成`（`tool/result_chars`）、`工具调用失败，已回填错误给模型`。
 
 ---
 
@@ -538,9 +597,9 @@ async function onAnswer(text) {
 `tests/conftest.py` 的 `isolated_env` 是 `autouse` fixture：
 
 1. `DATABASE_URL` 指向 `TEST_DATABASE_URL`（默认 `interview_coach_test`）；
-2. `LLM_MODE=mock`、清空 `LLM_API_KEY`；
+2. `LLM_MODE=mock`、清空 `LLM_API_KEY`；`AGENT_TOOLS_ENABLED=0` 关闭 MCP 工具循环（需要真实工具循环的 `tests/test_mcp.py` 用自带的 `mcp_env` fixture 单独打开）；
 3. 日志固定 `LOG_LEVEL=INFO`、`LOG_FORMAT=text`、`LOG_FILE=`（不写文件，测试日志由 pytest caplog 捕获）；`LLM_CONFIG_DIR=` 关闭用户 Key 文件持久化；`RESUME_DIR` 指向 `tmp_path` 隔离上传源文件；
-4. `config.reset_runtime_llm_cache()` → `db.reset_engine()` → `db.ensure_database()` → `db.init_db(drop_all=True)`（每用例清表重建，隔离数据）；
+4. `config.reset_runtime_llm_cache()` → `skills.reset_cache()` → `tools.reset_cache()` → `db.reset_engine()` → `db.ensure_database()` → `db.init_db(drop_all=True)`（每用例清表重建，隔离数据）；用例结束后 `tools.reset_cache()` → `mcp_client.shutdown()` → `skills.reset_cache()`，确保工具子进程与缓存不串用例；
 5. 提供 `default_user`（直接写库的测试账号）与 `auth_client`（登录后的 TestClient）fixture 供接口测试复用。
 
 | 文件 | 覆盖 |
@@ -554,6 +613,8 @@ async function onAnswer(text) {
 | `tests/test_llm_config.py` | 请求级 Key 优先级/隔离/非法值忽略、请求专属 Agent、全局 Agent 不被污染、每用户自定义 Key 隔离与持久化、留空沿用旧 Key、脱敏与占位符、环境变量 Key 不泄露、日志不含明文 Key、参数校验 400 |
 | `tests/test_resumes.py` | 上传 TXT / PDF / DOCX 提取文本、多版本保留与切换当前、下载源文件、会话引用所选版本（覆盖手贴文本、截断 8000、删除简历后快照保留、版本不存在 404）、用户隔离 404、重命名 / 删除清理文件、校验错误（.doc / 无扩展 / 空文件 / 坏文件 / 超大小）、简历数与版本上限无孤儿文件、未登录 401、注销账号清理简历目录 |
 | `tests/test_jd_upload.py` | JD 上传与按 `kind` 列表隔离、下载/重命名、会话引用所选 JD 版本（覆盖手贴文本、截断 6000、删除 JD 后快照保留、版本不存在 404）、手贴 JD 兼容、非法 `kind` 400、跨类型引用 404、简历与 JD 数量上限按类型分别计数且无孤儿文件、用户隔离 404、未登录 401 |
+| `tests/test_skills.py` | 技能包校验通过、岗位精确 / 别名 / 兜底匹配、面试类型与级别回退、system prompt 注入【岗位技能包】与类型策略、维度权重加权计分、Mock 题库按岗位别名取题、`GET /api/presets` 暴露岗位 `focus` / 策略 / `tools` 开关 |
+| `tests/test_mcp.py` | `mcp_server._search` / `_role_skill` 排序与字段、真实 stdio 子进程 `list_tools` + `call_tool` 往返、`openai_tools()` / `prompt_hint()`、工具循环（第 1 轮带 `tools`、工具消息 `tool_call_id` 回填、末轮强制无工具）、关闭开关时降级、工具报错回填、MCP 不可用退化为无工具且只尝试 1 次（退避）、`agent.create_session` 真实模型路径走工具调用 |
 
 ### 5.3 CI（`.github/workflows/ci.yml`）
 
@@ -563,7 +624,7 @@ async function onAnswer(text) {
 
 ### 5.4 Docker 与 compose
 
-- `Dockerfile` 两阶段：`node:20-alpine` 构建前端 → `python:3.11-slim` 内 `pip install uv` + `uv sync --frozen --no-dev`（把 `.venv/bin` 加入 PATH），创建 `/app/logs`、`/app/data/users`、`/app/data/resumes`，默认 `LOG_LEVEL=INFO`、`LOG_FORMAT=json`、`LOG_FILE=/app/logs/app.log`、`LLM_CONFIG_DIR=/app/data/users`、`RESUME_DIR=/app/data/resumes`、`COOKIE_SECURE=false`，复制 `backend/` 与 `frontend/dist`，健康检查打 `/api/health`。
+- `Dockerfile` 两阶段：`node:20-alpine` 构建前端 → `python:3.11-slim` 内 `pip install uv` + `uv sync --frozen --no-dev`（把 `.venv/bin` 加入 PATH），创建 `/app/logs`、`/app/data/users`、`/app/data/resumes`，默认 `LOG_LEVEL=INFO`、`LOG_FORMAT=json`、`LOG_FILE=/app/logs/app.log`、`LLM_CONFIG_DIR=/app/data/users`、`RESUME_DIR=/app/data/resumes`、`COOKIE_SECURE=false`、`AGENT_TOOLS_ENABLED=1`、`AGENT_TOOL_MAX_ROUNDS=2`、`MCP_TIMEOUT_SECONDS=15`，复制 `backend/`（含 `backend/skill_packs/*.json`）与 `frontend/dist`，健康检查打 `/api/health`。
 - `docker-compose.yml`：`mysql`（8.0，utf8mb4，健康检查，挂载 `mysql-data` 与初始化 SQL，映射 `127.0.0.1:3307:3306`）+ `app`（`depends_on: mysql condition: service_healthy`，`DATABASE_URL` 指向容器内 `mysql:3306`，`LOG_*` / `LLM_CONFIG_DIR` / `COOKIE_SECURE` 可透传环境变量，日志卷 `app-logs:/app/logs`、每用户 Key 配置卷 `app-data:/app/data` 持久化）。
 
 ---
@@ -608,10 +669,13 @@ async function onAnswer(text) {
 4. `tests/test_api.py` / `tests/test_auth.py` 补接口与鉴权测试，`frontend/src/api.js` 补方法；
 5. 更新 `docs/api.md`。
 
-### 7.4 改提示词 / 评分规则
+### 7.4 改提示词 / 评分规则 / 岗位与题库
 
-- 提示词模板都在 `prompts.py`；评分维度常量 `DIMENSIONS` 同时驱动前端维度条与报告聚合，增删维度需注意旧数据。
-- 调整 Mock 行为改 `agent.py` 的 `_mock_*` 方法，并补 `tests/test_agent.py` 断言。
+- 提示词模板都在 `prompts.py`：人设与准则在 `build_system_prompt()`，各环节模板对应 `build_*_messages()`；`DIMENSIONS` 取自 `skills.DIMENSIONS`，同时驱动前端维度条与报告聚合，增删维度需同步 `skill_packs/roles.json` 的权重并注意旧数据。
+- **岗位技能包**：改岗位考察重点、出题角度、维度权重、面试类型 / 级别策略 → 编辑 `backend/skill_packs/roles.json`、`strategies.json`（JSON 无热加载，改完重启进程；启动时 `skills.validate()` 会校验并告警，权重不为 100 时自动按比例归一化）。
+- **题库**：`backend/skill_packs/question_bank.json` 是唯一题库（Mock 按岗位取题、MCP `search_questions` 检索都读它）；新增岗位时在 `roles.json` 加一项并在题库补题，`PRESETS` 未覆盖的岗位会按别名匹配或落到 `通用岗位`。
+- **工具能力**：新增 MCP 工具只需在 `mcp_server.py` 上加 `@mcp.tool()`，`tools.openai_tools()` 自动把它转为 function calling schema（无需改 `tools.py`）；新增工具时确认 `prompt_hint()` 的描述仍准确，并补 `tests/test_mcp.py`。
+- 调整 Mock 行为改 `agent.py` 的 `_mock_*` 方法（Mock 评分也按岗位权重加权），并补 `tests/test_agent.py` / `tests/test_skills.py` 断言。
 
 ### 7.5 新增登录认证方式 / 权限控制
 
@@ -619,7 +683,7 @@ async function onAnswer(text) {
 - 路由鉴权用 `CurrentUser` 依赖；新增需登录接口直接声明该类型即可，未登录自动 401。
 - 资源归属校验放在 `agent._require_session` 与 `store` 的 `user_id` 条件上，不要只在路由层做判断。
 
-### 7.5 改造成流式输出（SSE）
+### 7.6 改造成流式输出（SSE）
 
 1. `llm.py` 增加 `stream_chat()` 生成器；
 2. `agent.py` 拆分「评估完成」与「生成下一题」为可流式的步骤；
@@ -635,7 +699,7 @@ async function onAnswer(text) {
 1. `backend/agent.py` 的 `answer()`（全部业务流，注意每个方法都带 `user_id` 归属校验）
 2. `backend/main.py` + `auth.py` + `security.py`（登录态、鉴权依赖、路由如何暴露）
 3. `backend/models.py` → `db.py` → `store.py`（数据怎么落 MySQL、按用户隔离）
-4. `backend/prompts.py` → `llm.py`、`config.py`（模型怎么问、怎么解析、Key 怎么隔离）
+4. `backend/prompts.py` → `skills.py` + `skill_packs/` → `tools.py` / `mcp_client.py` / `mcp_server.py` → `llm.py`、`config.py`（模型怎么问、岗位与题库怎么注入、工具怎么调、Key 怎么隔离）
 5. `frontend/src/App.vue` → `LoginView.vue` → `ChatPanel.vue` → 其他组件
 6. `backend/logging_config.py` 与 `main.py` 的访问日志中间件（排查链路怎么串起来）
 7. `tests/` 与 `scripts/smoke_test.py`，对照跑一遍
@@ -686,3 +750,6 @@ $env:LOG_LEVEL="DEBUG"; $env:LOG_FORMAT="json"; uv run uvicorn backend.main:app 
 | 没有生成 `logs/app.log` | 是否设置了 `LOG_FILE=`（空串关闭文件日志）、进程对 `logs/` 是否有写权限（无权限会降级为仅控制台并打 WARNING）；`delay=True` 下首次真正写日志才创建文件 |
 | pytest 失败提示库不存在 | 先 `docker compose up -d mysql`；自备 MySQL 需按 README 建 `interview_coach_test` 并授权 |
 | 改了 `.env` 不生效 | 重启 uvicorn；已有同名环境变量优先级高于 `.env`；`LOG_*` 改动需重启进程重新执行 `setup_logging()` |
+| 真实模型模式下日志出现「MCP 工具不可用，暂时退化为无工具模式」 | 不影响主流程（退化为普通 JSON 调用，60 秒内不重试）；检查 `.venv` 是否装了 `mcp>=1.0,<2.0`、`backend/skill_packs/*.json` 是否完整、`MCP_TIMEOUT_SECONDS` 是否过小；手动验证：`.venv/Scripts/python.exe -m backend.mcp_server` 应无报错并等待 stdin，或运行 `uv run pytest tests/test_mcp.py -q` |
+| 模型不调用题库工具 / 回答与岗位不匹配 | 确认 `AGENT_TOOLS_ENABLED=1`、`AGENT_TOOL_MAX_ROUNDS>0`，`GET /api/presets` 的 `tools.enabled` 为 `true`；岗位名是否命中 `roles.json` 的 `name` 或 `aliases`（未命中落 `通用岗位`）；日志搜「模型请求调用工具」看模型是否真的发起了 `tool_calls` |
+| 改了 `skill_packs/*.json` 页面没变化 | 技能包与题库是启动加载并缓存的，需重启后端；启动日志若出现「岗位技能包配置存在问题」WARNING，按提示修正 JSON 或权重 |

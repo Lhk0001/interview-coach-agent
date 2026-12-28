@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import auth, config, db, prompts, resumes, security, store
+from . import auth, config, db, mcp_client, prompts, resumes, security, skills, store, tools
 from .agent import AgentError, InterviewAgent
 from .llm import build_llm
 from .logging_config import (
@@ -71,8 +71,22 @@ async def lifespan(_: FastAPI):
     except Exception:
         logger.critical("数据库初始化失败，服务无法启动", exc_info=True)
         raise
-    yield
-    logger.info("应用关闭")
+    try:
+        problems = skills.validate()
+    except skills.SkillConfigError:
+        logger.critical("岗位技能包加载失败，服务无法启动", exc_info=True)
+        raise
+    if problems:
+        logger.warning("岗位技能包配置存在问题", extra={"problems": "; ".join(problems)})
+    try:
+        yield
+    finally:
+        try:
+            mcp_client.shutdown()
+        except Exception:  # pragma: no cover - 关闭失败不影响退出
+            logger.warning("关闭 MCP 会话失败", exc_info=True)
+        tools.reset_cache()
+        logger.info("应用关闭")
 
 
 app = FastAPI(title=config.APP_NAME, version=config.APP_VERSION, lifespan=lifespan)
@@ -395,14 +409,23 @@ def clear_llm_config(user: CurrentUser) -> Dict[str, Any]:
 
 @app.get("/api/presets")
 def presets(_: CurrentUser) -> Dict[str, Any]:
+    focus_map = skills.role_focus_map()
+    roles = [{**item, "focus": focus_map.get(item["role"], [])} for item in prompts.PRESETS]
+    max_rounds = config.agent_tool_max_rounds()
     return {
-        "roles": prompts.PRESETS,
+        "roles": roles,
         "levels": prompts.LEVELS,
         "interview_types": prompts.INTERVIEW_TYPES,
         "difficulties": prompts.DIFFICULTIES,
         "dimensions": prompts.DIMENSIONS,
         "max_followups": prompts.MAX_FOLLOWUPS,
         "max_questions": {"min": 3, "max": 10, "default": 5},
+        "interview_type_guides": skills.interview_type_guides(),
+        "level_guides": skills.level_guides(),
+        "tools": {
+            "enabled": config.agent_tools_enabled() and max_rounds > 0,
+            "max_rounds": max_rounds,
+        },
     }
 
 

@@ -5,7 +5,7 @@ import logging
 import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from . import prompts, store
+from . import prompts, skills, store, tools
 from .llm import LLMClient, LLMError, build_llm
 
 logger = logging.getLogger(__name__)
@@ -89,8 +89,12 @@ class InterviewAgent:
             if self.llm.mock:
                 opening, question = self._mock_start(session)
             else:
-                data = self.llm.chat_json(
-                    prompts.build_start_messages(session), temperature=0.8, max_tokens=800
+                data = tools.chat_json_with_tools(
+                    self.llm,
+                    prompts.build_start_messages(session, tool_hint=tools.prompt_hint()),
+                    temperature=0.8,
+                    max_tokens=800,
+                    log_extra={"user_id": user_id, "session_id": sid, "stage": "start"},
                 )
                 opening = _text(data.get("opening")) or (
                     f"你好，欢迎参加本次「{session['job_role']}」"
@@ -429,12 +433,19 @@ class InterviewAgent:
         last_eval = evals[-1] if evals else None
         asked = [e["question"] for e in evals if e.get("question")]
         try:
-            data = self.llm.chat_json(
+            data = tools.chat_json_with_tools(
+                self.llm,
                 prompts.build_next_question_messages(
-                    session, self._transcript(session_id), asked, last_eval, next_index
+                    session,
+                    self._transcript(session_id),
+                    asked,
+                    last_eval,
+                    next_index,
+                    tool_hint=tools.prompt_hint(),
                 ),
                 temperature=0.8,
                 max_tokens=600,
+                log_extra={"user_id": user_id, "session_id": session_id, "stage": "next_question"},
             )
         except LLMError as exc:
             raise AgentError(f"生成下一题失败：{exc}", 502) from exc
@@ -453,17 +464,29 @@ class InterviewAgent:
             temperature=0.2,
             max_tokens=1200,
         )
-        return self._normalize_evaluation(data)
+        return self._normalize_evaluation(data, skills.dimension_weights(session["job_role"]))
 
     @staticmethod
-    def _normalize_evaluation(data: Dict[str, Any]) -> Dict[str, Any]:
+    def _normalize_evaluation(
+        data: Dict[str, Any], weights: Optional[Dict[str, int]] = None
+    ) -> Dict[str, Any]:
         raw_dims_value = data.get("dimensions")
         raw_dims: Dict[str, Any] = raw_dims_value if isinstance(raw_dims_value, dict) else {}
         dims: Dict[str, Any] = {name: _parse_score(raw_dims.get(name)) for name in prompts.DIMENSIONS}
         score = _parse_score(data.get("score"))
         valid = [value for value in dims.values() if value is not None]
         if score is None:
-            score = round(sum(valid) / len(valid), 1) if valid else 60.0
+            weighted = (
+                skills.weighted_score(
+                    {name: value for name, value in dims.items() if value is not None}, weights
+                )
+                if weights
+                else None
+            )
+            if weighted is not None:
+                score = weighted
+            else:
+                score = round(sum(valid) / len(valid), 1) if valid else 60.0
         for name in prompts.DIMENSIONS:
             if dims[name] is None:
                 dims[name] = score
@@ -511,6 +534,10 @@ class InterviewAgent:
             "表达沟通": round(min(100.0, score + 2.0), 1),
             "岗位匹配": round(min(100.0, score), 1),
         }
+        # Mock 模式下也按岗位技能包的维度权重计算综合分，体现不同岗位的评分侧重
+        weighted = skills.weighted_score(dims, skills.dimension_weights(session["job_role"]))
+        if weighted is not None:
+            score = weighted
 
         strengths: List[str] = []
         weaknesses: List[str] = []
@@ -758,7 +785,7 @@ class InterviewAgent:
     # ============================ Mock 出题 ============================
 
     def _mock_question(self, session: Dict[str, Any], index: int) -> str:
-        bank = prompts.MOCK_QUESTIONS.get(session["job_role"]) or prompts.MOCK_QUESTIONS["通用岗位"]
+        bank = prompts.mock_questions_for(session["job_role"])
         if index <= len(bank):
             return bank[index - 1]
         return prompts.MOCK_GENERIC[(index - len(bank) - 1) % len(prompts.MOCK_GENERIC)]

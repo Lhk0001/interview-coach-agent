@@ -73,8 +73,12 @@
   | `schemas.py` | Pydantic 请求体与基础长度/范围校验 |
   | `store.py` | 业务 CRUD、归属过滤、事务、字典序列化 |
   | `agent.py` | 面试状态机、追问策略、评估归一化、报告生成 |
-  | `llm.py` | 模型调用、JSON 稳健解析、Mock 降级 |
-  | `prompts.py` | 提示词模板、岗位预设、Mock 题库 |
+  | `llm.py` | 模型调用（含 `complete()` 返回 `tool_calls`）、JSON 稳健解析、Mock 降级 |
+  | `prompts.py` | 提示词模板（注入岗位技能包段落）、岗位预设、Mock 题库（由技能包题库派生） |
+  | `skills.py` | 岗位技能包加载与匹配、面试类型 / 级别策略、权重归一化与加权计分、提示词段落拼装、启动校验；数据在 `backend/skill_packs/*.json`（纯数据，随 `backend/` 打包，改数据不改代码） |
+  | `tools.py` | MCP 工具转 function calling schema（缓存 + 失败退避）、`chat_json_with_tools` 工具循环、错误回填与降级 |
+  | `mcp_client.py` | MCP stdio 客户端（后台事件循环 + 持久会话、超时、`shutdown` 回收子进程） |
+  | `mcp_server.py` | 题库 MCP 子进程入口（`python -m backend.mcp_server`，stdio，不监听端口、不访问数据库；新增工具只需加 `@mcp.tool()`） |
   | `resumes.py` | 简历 / JD 文件解析、类型校验与源文件留存/清理 |
   | `config.py` | 集中配置（环境变量、默认值、业务上限、脱敏） |
   | `db.py` | 引擎、事务、建库建表、旧库迁移 |
@@ -124,7 +128,8 @@
 
 ## 7. 测试规范
 
-- 测试放 `tests/test_<主题>.py`，命名 `test_<行为>`；共享 fixture 在 `tests/conftest.py`（`isolated_env` 已隔离数据库、日志、Key 目录、`RESUME_DIR`）。
+- 测试放 `tests/test_<主题>.py`，命名 `test_<行为>`；共享 fixture 在 `tests/conftest.py`（`isolated_env` 已隔离数据库、日志、Key 目录、`RESUME_DIR`，并默认 `AGENT_TOOLS_ENABLED=0` 关闭 MCP 工具循环；用例结束调用 `tools.reset_cache()` / `mcp_client.shutdown()` / `skills.reset_cache()`）。
+- 新增外部依赖或后台子进程（如 MCP）时：默认在测试中关闭，再为需要的用例单独写 fixture 打开（见 `tests/test_mcp.py` 的 `mcp_env`），保证测试可重复、不残留进程、不受本机环境影响。
 - 新增持久化目录/外部依赖时，在 `isolated_env` 中指向 `tmp_path`，并关闭不必要的文件输出，保证测试可重复、不受本机环境影响。
 - 每个功能至少覆盖：
   1. 正常流程（接口状态码、响应结构、落库/落盘结果）；

@@ -60,16 +60,23 @@ def isolated_env(monkeypatch, tmp_path):
     monkeypatch.setenv("RESUME_DIR", str(tmp_path / "resumes"))
     # 测试不启用登录 / 注册限流（专用用例会单独打开）
     monkeypatch.setenv("AUTH_RATE_LIMIT_PER_MINUTE", "0")
+    # 默认关闭 MCP 工具调用，避免无关用例拉起子进程；MCP 相关用例会单独打开
+    monkeypatch.setenv("AGENT_TOOLS_ENABLED", "0")
 
-    from backend import config, db
+    from backend import config, db, mcp_client, skills, tools
 
     config.reset_runtime_llm_cache()
+    skills.reset_cache()
+    tools.reset_cache()
     db.reset_engine()
     db.ensure_database()
     db.init_db(drop_all=False)
     _clean_tables()
     yield
     config.reset_runtime_llm_cache()
+    tools.reset_cache()
+    mcp_client.shutdown()
+    skills.reset_cache()
     db.reset_engine()
 
 

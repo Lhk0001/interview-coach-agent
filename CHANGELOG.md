@@ -27,6 +27,20 @@
   - 前端：`ResumePicker.vue` / `ResumeLibraryModal.vue` 增加 `kind` 属性复用于简历与 JD（上传、多版本、查看提取文本、重命名、删除、下载）；新建面试新增「岗位 JD」行，选中 JD 时隐藏手贴 JD 文本框；会话头部显示「JD：文件名 · vN」来源标签；`api.js` 的 `listResumes(kind)` / `uploadResume(file, name, kind)` 支持类型
   - 测试：新增 `tests/test_jd_upload.py`（JD 上传与按类型列表隔离、会话引用所选 JD 版本与 6000 字截断、删除 JD 后快照保留、跨类型引用 404、非法 kind 400、按类型计数上限不产生孤儿文件、用户隔离 404、未登录 401）
 - 登录 / 注册按 IP 限流（默认 10 次/分钟，`AUTH_RATE_LIMIT_PER_MINUTE=0` 关闭；超限返回 429），防止 scrypt 被暴力请求打满 CPU
+- **岗位技能包（Skill）体系**（`backend/skills.py` + `backend/skill_packs/*.json`）：
+  - 岗位差异从「一句话变量」升级为结构化技能包：`roles.json` 为 8 个预设岗位 + 通用岗位定义别名、核心考察能力（focus）、建议出题角度、5 个评分维度权重（合计 100）与面试官提示；`strategies.json` 定义 4 种面试类型策略（含追问风格）与 3 个级别预期；`question_bank.json` 提供 64 道带类型 / 标签的岗位题库
+  - `prompts.py` 在 system prompt 统一拼入【岗位技能包】段落（开场 / 出题 / 评估 / 提示 / 报告共用），评估提示要求按岗位权重打分；`agent.py` 的 Mock 评估与缺失分数兜底按岗位权重加权；Mock 出题按岗位技能包别名匹配题库（如「后端开发工程师」命中 Java 后端题库），自定义岗位兜底通用岗位
+  - `GET /api/presets` 返回每个预设岗位的 `focus`、`interview_type_guides`、`level_guides` 与 `tools` 状态；新建面试表单展示所选岗位的考察重点、级别预期与面试类型策略
+  - 启动时校验技能包（缺岗位 / 权重不为 100 等问题记 WARNING；文件无法读取则拒绝启动）；无数据库变更
+  - 测试：新增 `tests/test_skills.py`（技能包校验、岗位/别名匹配、提示词注入、岗位权重计分、Mock 出题、`/api/presets`）
+- **Agent 工具调用（tool calling）+ 题库 MCP 服务**（`backend/tools.py`、`backend/mcp_client.py`、`backend/mcp_server.py`）：
+  - 新增 stdio MCP 服务 `python -m backend.mcp_server`（官方 MCP Python SDK `mcp>=1.0,<2.0`），提供 `search_questions`（按岗位 + 关键词检索题库）与 `get_role_skill`（查询岗位技能包）两个只读工具；独立子进程运行，不监听端口、不依赖数据库
+  - `mcp_client.py` 在后台线程维护每进程一条持久 stdio 会话，向同步 Agent 暴露 `list_tools` / `call_tool`（超时受 `MCP_TIMEOUT_SECONDS` 控制，应用关闭时回收子进程）
+  - `llm.py` 新增 `LLMClient.complete()` 支持 `tools` 与 `tool_calls`；`tools.chat_json_with_tools()` 实现 tool-calling 循环：开场与下一题可先调用 MCP 工具再输出 JSON，最多 `AGENT_TOOL_MAX_ROUNDS`（默认 2）轮，最后一轮强制不带工具
+  - 降级：`AGENT_TOOLS_ENABLED=0` / MCP 启动失败 / 工具调用报错时自动退化为原普通 JSON 调用（工具错误回填给模型，MCP 故障后 60 秒退避）；Mock 模式不拉起 MCP
+  - 新增环境变量 `AGENT_TOOLS_ENABLED`（默认 1）、`AGENT_TOOL_MAX_ROUNDS`（默认 2，0 关闭）、`MCP_TIMEOUT_SECONDS`（默认 15）；Docker / 生产编排已加默认值与说明
+  - 依赖新增 `mcp>=1.0,<2.0`
+  - 测试：新增 `tests/test_mcp.py`（题库检索、MCP 客户端往返、OpenAI tools 转换、tool 循环与降级、工具失败回填、MCP 不可用退避、真实模型开场走工具调用）
 - 新增 `scripts/loadtest.py` 压测脚本（`health` / `api` / `stream` 三种模式）
 - 生产编排默认 2 个 uvicorn worker（`APP_WORKERS` 可调）；`.env.production.example` 增加并发与性能可选项
 - `tests/test_ratelimit.py` 及多 worker 配置缓存刷新用例

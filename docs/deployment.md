@@ -22,6 +22,7 @@ mysql:8.0（仅内网，不对外暴露端口）
 
 - 对外只暴露 **80 / 443**；`app:8100` 与 `mysql:3306` 不对公网开放。
 - 数据持久化在 5 个命名卷：`mysql-data`（数据库）、`app-data`（每用户 API Key 配置 + 简历 / JD 源文件 `data/resumes`）、`app-logs`（日志）、`caddy-data`（证书）、`caddy-config`。
+- `app` 容器内除 uvicorn 进程外，还会按需懒启动 1 个（每 worker）题库 MCP 子进程，通过 stdio 与主进程通信，不监听端口、不增加编排配置；子进程随 worker 退出自动回收。
 - 相关文件：
 
 | 文件 | 作用 |
@@ -112,6 +113,11 @@ vim .env
 | `MAX_RESUME_BYTES` | `5242880` | 单个上传文件（简历 / JD）上限（字节，默认 5MB） |
 | `MAX_RESUMES_PER_USER` | `10` | 每用户简历份数上限 / JD 份数上限（按类型分别计数） |
 | `MAX_RESUME_VERSIONS` | `10` | 每份简历 / JD 版本数上限 |
+| `AGENT_TOOLS_ENABLED` | `1` | 是否允许真实模型调用 MCP 题库 / 技能包工具（`0` 关闭，退化为普通 JSON 调用，不启动 MCP 子进程） |
+| `AGENT_TOOL_MAX_ROUNDS` | `2` | 单次生成最多工具调用轮数（0~5，`0` 等同关闭；最后一轮强制不传工具以确保收敛） |
+| `MCP_TIMEOUT_SECONDS` | `15` | MCP 子进程启动与单次工具调用超时（秒） |
+
+> MCP 工具服务是 `app` 容器内按需拉起的子进程（`python -m backend.mcp_server`，stdio 通信，**不监听任何端口**）：每个 uvicorn worker 在首次工具调用时懒启动 1 个，空闲常驻、随 worker 退出回收；无需额外容器、端口或环境变量。容器内可用 `docker compose -f docker-compose.prod.yml exec app ps aux | grep backend.mcp_server` 确认，日志搜「MCP 工具不可用，暂时退化为无工具模式」判断是否退化。
 
 > 应用连接串由编排自动拼装为 `mysql+pymysql://interview:${MYSQL_PASSWORD}@mysql:3306/interview_coach?charset=utf8mb4`，无需手动填写。
 > `MYSQL_*_PASSWORD` 只在**首次创建 `mysql-data` 数据卷**时写入数据库；之后修改 `.env` 不会自动改库中密码（见「常见问题」）。
@@ -293,6 +299,8 @@ docker run --rm \
 | 面试官回复不是逐字出现，而是一次性整段 | 反向代理缓冲了 SSE 响应 | 确认挂载的是仓库内 `deploy/Caddyfile`（含 `flush_interval -1`）；若换 Nginx 需 `proxy_buffering off` |
 | 页面自定义 Key 保存后重启丢失 | `app-data` 卷未挂载或被 `down -v` 删除 | 确认 `docker-compose.prod.yml` 中 `app` 的 `app-data:/app/data` 挂载；被删需重新填写 |
 | `port is already allocated`（80 / 443 被占用） | 服务器已有 Nginx / Apache 占用端口 | 停掉宿主机 Web 服务，或改用第 11 节的 Nginx 方案并复用现有反代 |
+| 真实模型模式下日志出现「MCP 工具不可用，暂时退化为无工具模式」 | `mcp` 依赖缺失 / `skill_packs/*.json` 缺失或损坏 / 子进程启动超时（`MCP_TIMEOUT_SECONDS`） | 不影响主流程（退化为普通 JSON 调用，60 秒内不重试）；重新构建镜像后 `docker compose -f docker-compose.prod.yml exec app python -m backend.mcp_server` 应无报错并等待输入；确认镜像内 `/app/backend/skill_packs/` 存在 JSON 文件 |
+| 想临时关闭工具调用（排查模型 / 降本） | — | `.env` 设 `AGENT_TOOLS_ENABLED=0`（或 `AGENT_TOOL_MAX_ROUNDS=0`），`up -d` 重启 `app`；`GET /api/presets` 的 `tools.enabled` 应变为 `false` |
 
 ## 10. 安全清单
 
@@ -372,6 +380,8 @@ server {
 | `DATABASE_POOL_SIZE` | `10` | 每进程常驻数据库连接数 |
 | `DATABASE_MAX_OVERFLOW` | `20` | 每进程突发连接数（2 worker 合计最多 60，MySQL 默认上限 151） |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `10` | 每 IP 每分钟登录 / 注册上限，`0` 关闭 |
+
+> 开启工具调用（默认）后，每个 worker 在首次需要工具时会懒启动 1 个 MCP 子进程（`python -m backend.mcp_server`，仅用于题库 / 技能包查询），每个约增加 30~50M 内存与首次调用约 0.5~1 秒的启动延迟，之后常驻复用；内存紧张时可用 `AGENT_TOOLS_ENABLED=0` 关闭（Mock 模式不拉子进程）。
 
 压测（服务启动后，在服务器或本地执行）：
 

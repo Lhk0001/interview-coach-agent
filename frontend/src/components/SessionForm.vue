@@ -26,6 +26,13 @@ const localError = ref('')
 
 const minQuestions = computed(() => props.presets.max_questions?.min || 3)
 const maxQuestionsLimit = computed(() => props.presets.max_questions?.max || 10)
+const roleFocus = computed(() => {
+  if (role.value === CUSTOM_ROLE) return []
+  const matched = props.presets.roles.find((item) => item.role === role.value)
+  return matched?.focus || []
+})
+const levelGuide = computed(() => props.presets.level_guides?.[level.value] || '')
+const typeGuide = computed(() => props.presets.interview_type_guides?.[interviewType.value] || '')
 
 const roleOptions = computed(() => [
   ...props.presets.roles.map((item) => ({
@@ -99,6 +106,9 @@ function submit() {
             maxlength="50"
             placeholder="输入岗位名称，如：算法工程师"
           />
+          <p v-if="roleFocus.length" class="form-hint">
+            考察重点：{{ roleFocus.join(' · ') }}
+          </p>
         </div>
       </div>
 
@@ -106,6 +116,7 @@ function submit() {
         <span class="form-label">级别</span>
         <div class="form-control">
           <AppSegmented v-model="level" :options="presets.levels" aria-label="级别" :disabled="busy" />
+          <p v-if="levelGuide" class="form-hint">{{ levelGuide }}</p>
         </div>
       </div>
 
@@ -130,6 +141,7 @@ function submit() {
             aria-label="面试类型"
             :disabled="busy"
           />
+          <p v-if="typeGuide" class="form-hint">{{ typeGuide }}</p>
         </div>
       </div>
 

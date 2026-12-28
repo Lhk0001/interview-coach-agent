@@ -1,11 +1,18 @@
-"""提示词模板、面试配置预设与 Mock 题库。"""
+"""提示词模板、面试配置预设与 Mock 题库。
+
+岗位差异通过「共享模板 + 岗位技能包」（``backend/skills.py``）注入：
+system prompt 会按 job_role / interview_type / level 拼入【岗位技能包】段落；
+Mock 题库与 MCP 题库检索工具共用 ``backend/skill_packs/question_bank.json``。
+"""
 from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from . import skills
+
 MAX_FOLLOWUPS = 2
 
-DIMENSIONS: List[str] = ["专业准确性", "逻辑结构", "实践深度", "表达沟通", "岗位匹配"]
+DIMENSIONS: List[str] = list(skills.DIMENSIONS)
 
 PRESETS: List[Dict[str, str]] = [
     {"role": "AI应用开发工程师", "desc": "RAG / Agent / 大模型应用落地"},
@@ -40,72 +47,27 @@ MOCK_FOLLOWUPS: List[str] = [
     "如果当时条件受限或者方案失败，你会怎么调整？请说说你的判断依据。",
 ]
 
-MOCK_QUESTIONS: Dict[str, List[str]] = {
-    "AI应用开发工程师": [
-        "请介绍一下你做过的最有代表性的一个 AI 应用项目，重点说明你的角色和核心技术方案。",
-        "在 RAG 系统中，你如何提升检索召回率与回答准确率？请结合具体做法说明。",
-        "如何评估一个 AI Agent 的效果？你会设计哪些评测指标和验证流程？",
-        "请谈谈你对大模型幻觉问题的理解，以及在实际项目中如何缓解。",
-        "如果线上接口响应变慢，你会如何排查和优化一个 LLM 应用的性能？",
-        "讲一次你在项目中遇到的最大技术难题，你是如何定位并解决的？",
-    ],
-    "Java后端工程师": [
-        "请介绍一个你负责过的核心后端项目，说明系统规模、你的职责和技术选型。",
-        "高并发场景下，你如何设计接口的幂等与限流？请结合项目举例。",
-        "谈谈你对数据库索引的理解，遇到慢 SQL 时你的排查思路是什么？",
-        "分布式事务有哪些常见方案？你在项目中是如何取舍的？",
-        "线上服务突然出现大量超时，你会如何一步步定位问题？",
-        "讲一次你做过的最有价值的性能优化，优化前后的指标是多少？",
-    ],
-    "前端开发工程师": [
-        "请介绍一个你最有代表性的前端项目，说明技术栈、你的职责和难点。",
-        "页面首屏加载慢时，你通常会从哪些方面做性能优化？",
-        "谈谈你对 Vue 或 React 响应式原理的理解。",
-        "如何设计一个可复用、易维护的组件？请结合项目举例。",
-        "遇到线上白屏或兼容性问题，你的排查流程是什么？",
-        "讲一次你和后端或设计协作中解决分歧的经历。",
-    ],
-    "产品经理": [
-        "请介绍一个你主导过的产品功能，说明需求来源、方案和上线后的效果。",
-        "需求排期冲突时，你如何确定优先级？请举例说明你的判断依据。",
-        "你如何验证一个需求是否值得做？会看哪些数据和信号？",
-        "讲一次你推动跨团队协作达成目标的经历，你遇到了什么阻力？",
-        "如果核心指标突然下滑，你会如何分析和定位问题？",
-        "你如何收集和筛选用户反馈？举一个反馈转化为功能的例子。",
-    ],
-    "数据分析师": [
-        "请介绍一个你做过的最有价值的分析项目，说明业务问题、分析过程和结论。",
-        "某天业务核心指标突然下降 20%，你会如何排查？",
-        "你如何设计一套指标体系？请结合具体业务说明。",
-        "谈谈你对 A/B 实验的理解，如何判断实验结果是否可信？",
-        "你平时会写哪些复杂 SQL？请举一个窗口函数或关联查询的例子。",
-        "讲一次你的分析结论推动了业务决策的经历。",
-    ],
-    "售前/招投标专员": [
-        "请介绍一个你完整参与过的投标项目，说明项目背景、你的角色和最终结果。",
-        "拿到一份招标文件后，你会如何拆解关键要求并组织标书？",
-        "讲一次你在标书编写或答疑中化解风险、保障中标的经历。",
-        "如何理解招标文件中的技术要求与商务条款，发现风险点怎么处理？",
-        "如果投标截止时间很紧、资源不足，你会如何安排优先级？",
-        "你如何与销售、技术、商务团队协作完成一次高质量投标？",
-    ],
-    "销售经理": [
-        "请介绍你目前或最近负责的销售业务，说明目标客户、业绩和达成情况。",
-        "请讲一个你从零开拓并成交的典型客户案例。",
-        "客户表示「你们太贵了」时，你会如何应对？",
-        "你如何管理销售漏斗，保证业绩的可预测性？",
-        "讲一次你丢单的经历，你从中复盘出了什么？",
-        "如果季度目标只完成了 60%，你会如何制定冲刺计划？",
-    ],
-    "通用岗位": [
-        "请先做一个 1 分钟的自我介绍，重点说明你的经历和这个岗位的匹配点。",
-        "请介绍一件你最有成就感的事，你具体做了什么？",
-        "讲一次你面对压力或挫折并调整过来的经历。",
-        "你如何快速学习一个全新的领域？请举一个例子。",
-        "如果你和同事在方案上意见不一致，你会怎么处理？",
-        "你为什么考虑这个岗位？未来 1~3 年的职业规划是什么？",
-    ],
-}
+def _mock_banks_from_skill_packs() -> Dict[str, List[str]]:
+    """按岗位汇总题库文件中的题目（保持文件内顺序），用于 Mock 出题。"""
+    banks: Dict[str, List[str]] = {}
+    for item in skills.question_bank():
+        role = str(item.get("role") or "").strip()
+        question = str(item.get("question") or "").strip()
+        if role and question:
+            banks.setdefault(role, []).append(question)
+    return banks
+
+
+# Mock 题库与 MCP 题库检索工具共用 backend/skill_packs/question_bank.json
+MOCK_QUESTIONS: Dict[str, List[str]] = _mock_banks_from_skill_packs()
+
+
+def mock_questions_for(job_role: str) -> List[str]:
+    """按岗位技能包匹配 Mock 题库（支持别名匹配，兜底通用岗位）。"""
+    questions = skills.mock_questions(job_role)
+    if questions:
+        return questions
+    return MOCK_QUESTIONS.get(skills.GENERIC_ROLE) or list(MOCK_GENERIC)
 
 MOCK_GENERIC: List[str] = [
     "请结合你的经历，讲一个能体现你解决问题能力的具体案例。",
@@ -153,10 +115,15 @@ def _profile_block(session: Dict[str, Any]) -> str:
 
 
 def build_system_prompt(session: Dict[str, Any]) -> str:
+    skill_block = skills.build_prompt_block(
+        session["job_role"], session["interview_type"], session["level"]
+    )
     return f"""你是一位拥有 10 年招聘经验的资深面试官，正在为候选人进行一场「{session['job_role']} · {session['interview_type']}」模拟面试。
 
 【面试信息】
 {_profile_block(session)}
+
+{skill_block}
 
 【面试官准则】
 1. 专业、友善、有耐心，追问时有分寸地犀利，不刁难、不嘲讽。
@@ -168,7 +135,14 @@ def build_system_prompt(session: Dict[str, Any]) -> str:
 7. 需要结构化输出时，只输出一个合法 JSON 对象，不要使用 Markdown 代码块，不要附加任何解释。"""
 
 
-def build_start_messages(session: Dict[str, Any]) -> List[Dict[str, str]]:
+def _with_tool_hint(text: str, tool_hint: str) -> str:
+    hint = (tool_hint or "").strip()
+    return f"{text}\n\n{hint}" if hint else text
+
+
+def build_start_messages(
+    session: Dict[str, Any], tool_hint: str = ""
+) -> List[Dict[str, str]]:
     user = (
         "面试现在开始。请生成：\n"
         "1. opening：简短自然的开场白（自我介绍 + 说明流程，2~3 句）；\n"
@@ -177,7 +151,7 @@ def build_start_messages(session: Dict[str, Any]) -> List[Dict[str, str]]:
     )
     return [
         {"role": "system", "content": build_system_prompt(session)},
-        {"role": "user", "content": user},
+        {"role": "user", "content": _with_tool_hint(user, tool_hint)},
     ]
 
 
@@ -187,6 +161,7 @@ def build_next_question_messages(
     asked_questions: List[str],
     last_eval: Dict[str, Any] | None,
     next_index: int,
+    tool_hint: str = "",
 ) -> List[Dict[str, str]]:
     asked = "\n".join(f"{i + 1}. {q}" for i, q in enumerate(asked_questions)) or "（暂无）"
     if last_eval:
@@ -204,7 +179,7 @@ def build_next_question_messages(
     )
     return [
         {"role": "system", "content": build_system_prompt(session)},
-        {"role": "user", "content": user},
+        {"role": "user", "content": _with_tool_hint(user, tool_hint)},
     ]
 
 
@@ -218,6 +193,8 @@ def build_eval_messages(
         f"请评估候选人对第 {question_index} 题的作答（包含可能的追问与补充回答）。\n\n"
         f"【题目与作答记录】\n{qa_text}\n\n"
         "【评分维度】专业准确性、逻辑结构、实践深度、表达沟通、岗位匹配，各 0~100 分。\n"
+        "【岗位评分侧重】按 system 中【岗位技能包】的评分维度权重打分，核心考察能力相关维度要更严格，"
+        "综合 score 可参考各维度按权重的加权结果。\n"
         "【评分锚点】90~100 卓越：准确、深入且有独到见解；75~89 良好：要点完整、有案例支撑；"
         "60~74 合格：基本正确但深度或细节不足；40~59 偏弱：有明显缺漏或空泛；"
         "0~39 不合格：答非所问或存在明显错误。请客观严格，不要虚高。\n"
