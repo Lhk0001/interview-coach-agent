@@ -119,14 +119,16 @@ export const api = {
   skip: (id) => request(`/api/sessions/${id}/skip`, { method: 'POST' }),
   finish: (id) => request(`/api/sessions/${id}/finish`, { method: 'POST' }),
 
-  // 简历库：上传源文件（PDF / DOCX / TXT / MD）、查看提取文本、多版本与下载
-  listResumes: () => request('/api/resumes'),
+  // 简历 / JD 文件库：上传源文件（PDF / DOCX / TXT / MD）、查看提取文本、多版本与下载
+  listResumes: (kind = 'resume') =>
+    request(`/api/resumes?kind=${encodeURIComponent(kind)}`),
   getResume: (id) => request(`/api/resumes/${id}`),
   getResumeVersion: (id, version) => request(`/api/resumes/${id}/versions/${version}`),
-  uploadResume: (file, name = '') => {
+  uploadResume: (file, name = '', kind = 'resume') => {
     const form = new FormData()
     form.append('file', file)
     if (name) form.append('name', name)
+    if (kind && kind !== 'resume') form.append('kind', kind)
     return request('/api/resumes', { method: 'POST', body: form })
   },
   uploadResumeVersion: (id, file) => {

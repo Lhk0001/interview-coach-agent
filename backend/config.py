@@ -163,7 +163,7 @@ def auth_rate_limit_per_minute() -> int:
 
 
 def resume_dir() -> str:
-    """简历源文件存储目录（RESUME_DIR；默认 data/resumes，生产挂载在 app-data 卷内）。"""
+    """简历 / JD 源文件存储目录（RESUME_DIR；默认 data/resumes，生产挂载在 app-data 卷内）。"""
     load_env()
     raw = os.getenv("RESUME_DIR")
     if raw is None:
@@ -172,19 +172,19 @@ def resume_dir() -> str:
 
 
 def max_resume_bytes() -> int:
-    """单个简历文件大小上限（字节），默认 5 MB。"""
+    """单个上传文件（简历 / JD）大小上限（字节），默认 5 MB。"""
     load_env()
     return _int_env("MAX_RESUME_BYTES", DEFAULT_MAX_RESUME_BYTES, 1024)
 
 
 def max_resumes_per_user() -> int:
-    """每个用户最多保留的简历份数，默认 10。"""
+    """每个用户最多保留的简历份数 / JD 份数（按类型分别计数），默认各 10。"""
     load_env()
     return _int_env("MAX_RESUMES_PER_USER", DEFAULT_MAX_RESUMES_PER_USER, 1)
 
 
 def max_resume_versions() -> int:
-    """每份简历最多保留的历史版本数，默认 10。"""
+    """每份简历 / JD 最多保留的历史版本数，默认 10。"""
     load_env()
     return _int_env("MAX_RESUME_VERSIONS", DEFAULT_MAX_RESUME_VERSIONS, 1)
 

@@ -19,6 +19,7 @@ const difficulty = ref('中等')
 const maxQuestions = ref(props.presets.max_questions?.default || 5)
 const resume = ref({ id: '', version: null })
 const resumeText = ref('')
+const jd = ref({ id: '', version: null })
 const jdText = ref('')
 const showExtra = ref(false)
 const localError = ref('')
@@ -61,9 +62,11 @@ function submit() {
     difficulty: difficulty.value,
     max_questions: maxQuestions.value,
     resume_text: resume.value.id ? '' : resumeText.value.trim(),
-    jd_text: jdText.value.trim(),
+    jd_text: jd.value.id ? '' : jdText.value.trim(),
     resume_id: resume.value.id || '',
     resume_version: resume.value.id ? resume.value.version || null : null,
+    jd_id: jd.value.id || '',
+    jd_version: jd.value.id ? jd.value.version || null : null,
   })
 }
 </script>
@@ -150,10 +153,17 @@ function submit() {
       </div>
 
       <div class="form-row">
+        <span class="form-label">岗位 JD</span>
+        <div class="form-control">
+          <ResumePicker v-model="jd" kind="jd" :disabled="busy" />
+        </div>
+      </div>
+
+      <div class="form-row">
         <span class="form-label">补充材料</span>
         <div class="form-control">
           <button type="button" class="link-btn" :aria-expanded="showExtra" @click="showExtra = !showExtra">
-            {{ showExtra ? '收起补充材料' : '粘贴简历文本 / 填写岗位 JD（可选）' }}
+            {{ showExtra ? '收起补充材料' : '粘贴简历文本 / 岗位 JD 文本（可选）' }}
             <span class="link-caret" :class="{ open: showExtra }">▾</span>
           </button>
           <template v-if="showExtra">
@@ -169,8 +179,8 @@ function submit() {
             <p v-else class="form-hint">
               已选择上方简历，面试官会读取所选版本的提取文本，此处无需再粘贴简历。
             </p>
-            <label class="field">
-              <span>岗位 JD</span>
+            <label v-if="!jd.id" class="field">
+              <span>岗位 JD 文本</span>
               <textarea
                 v-model="jdText"
                 rows="3"
@@ -178,6 +188,9 @@ function submit() {
                 placeholder="粘贴岗位 JD，让题目更有针对性"
               ></textarea>
             </label>
+            <p v-else class="form-hint">
+              已选择上方 JD，面试官会读取所选版本的提取文本，此处无需再粘贴岗位描述。
+            </p>
           </template>
         </div>
       </div>

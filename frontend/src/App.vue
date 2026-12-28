@@ -545,6 +545,13 @@ onUnmounted(() => {
                 >
                   简历：{{ currentSession.resume_name }} · v{{ currentSession.resume_version }}
                 </span>
+                <span
+                  v-if="currentSession.jd_name"
+                  class="resume-tag"
+                  :title="`本次面试使用的岗位 JD：${currentSession.jd_name}（v${currentSession.jd_version}）`"
+                >
+                  JD：{{ currentSession.jd_name }} · v{{ currentSession.jd_version }}
+                </span>
               </div>
             </div>
             <div class="header-actions">

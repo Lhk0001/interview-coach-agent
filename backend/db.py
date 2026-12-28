@@ -115,9 +115,17 @@ def _add_column(engine: Engine, table: str, column: str, ddl: str) -> None:
 
 
 def _migrate_schema(engine: Engine) -> None:
-    """兼容旧库：补齐 sessions 的历史列（user_id 与简历来源字段），不破坏已有数据。"""
+    """兼容旧库：补齐 sessions 的历史列（user_id、简历 / JD 来源字段）与 resumes.kind，不破坏已有数据。"""
     inspector = inspect(engine)
-    if "sessions" not in inspector.get_table_names():
+    tables = set(inspector.get_table_names())
+    if "resumes" in tables:
+        resume_columns = {column["name"] for column in inspector.get_columns("resumes")}
+        if "kind" not in resume_columns:
+            # 旧库中的简历记录默认归为 resume 类型，历史 JD 下载通过 kind 区分
+            _add_column(
+                engine, "resumes", "kind", "kind VARCHAR(16) NOT NULL DEFAULT 'resume'"
+            )
+    if "sessions" not in tables:
         return
     columns = {column["name"] for column in inspector.get_columns("sessions")}
     if "user_id" not in columns:
@@ -151,6 +159,9 @@ def _migrate_schema(engine: Engine) -> None:
         ("resume_id", "resume_id VARCHAR(32) NULL"),
         ("resume_version", "resume_version INT NULL"),
         ("resume_name", "resume_name VARCHAR(200) NULL"),
+        ("jd_id", "jd_id VARCHAR(32) NULL"),
+        ("jd_version", "jd_version INT NULL"),
+        ("jd_name", "jd_name VARCHAR(200) NULL"),
     ):
         if column not in columns:
             _add_column(engine, "sessions", column, ddl)

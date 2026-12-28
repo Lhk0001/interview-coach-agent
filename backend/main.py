@@ -418,7 +418,7 @@ def create_session(payload: SessionCreate, user: CurrentUser) -> Dict[str, Any]:
     resume_id = (payload.resume_id or "").strip()
     if resume_id:
         resume = store.get_resume(resume_id, user_id)
-        if not resume:
+        if not resume or resume.get("kind") != "resume":
             raise HTTPException(status_code=404, detail="所选简历不存在或已被删除，请重新选择")
         version = int(payload.resume_version or resume["current_version"])
         version_row = store.get_resume_version(resume_id, user_id, version)
@@ -442,6 +442,33 @@ def create_session(payload: SessionCreate, user: CurrentUser) -> Dict[str, Any]:
         data["resume_id"] = ""
         data["resume_version"] = None
         data["resume_name"] = ""
+    jd_id = (payload.jd_id or "").strip()
+    if jd_id:
+        jd = store.get_resume(jd_id, user_id)
+        if not jd or jd.get("kind") != "jd":
+            raise HTTPException(status_code=404, detail="所选 JD 不存在或已被删除，请重新选择")
+        jd_version = int(payload.jd_version or jd["current_version"])
+        jd_row = store.get_resume_version(jd_id, user_id, jd_version)
+        if not jd_row:
+            raise HTTPException(status_code=404, detail="所选 JD 版本不存在，请重新选择版本")
+        # 以 JD 该版本的提取文本作为本次面试的岗位描述（会话 jd_text 上限 6000 字）
+        data["jd_text"] = (jd_row["text_content"] or "")[:6000]
+        data["jd_id"] = jd_id
+        data["jd_version"] = jd_version
+        data["jd_name"] = jd_row["filename"]
+        logger.info(
+            "创建会话引用已上传 JD",
+            extra={
+                "user_id": user_id,
+                "jd_id": jd_id,
+                "jd_version": jd_version,
+                "jd_text_chars": len(data["jd_text"]),
+            },
+        )
+    else:
+        data["jd_id"] = ""
+        data["jd_version"] = None
+        data["jd_name"] = ""
     return _run(get_request_agent(user_id).create_session, data, user_id=user_id)
 
 
@@ -637,7 +664,7 @@ def finish(session_id: str, user: CurrentUser) -> Dict[str, Any]:
     return _run(get_request_agent(user_id).finish, session_id, user_id=user_id)
 
 
-# ------------------------------ 简历库 ------------------------------
+# ------------------------------ 简历 / JD 文件库 ------------------------------
 
 
 def _format_size_limit(limit: int) -> str:
@@ -647,7 +674,7 @@ def _format_size_limit(limit: int) -> str:
 
 
 async def _prepare_resume_upload(
-    file: UploadFile,
+    file: UploadFile, label: str = "简历"
 ) -> Tuple[str, bytes, str, str, bool, str]:
     """校验扩展名与大小、读取上传内容，并在线程池做文本提取。
 
@@ -671,7 +698,7 @@ async def _prepare_resume_upload(
             if len(chunks) > limit:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"简历文件不能超过 {_format_size_limit(limit)}",
+                    detail=f"{label}文件不能超过 {_format_size_limit(limit)}",
                 )
     finally:
         await file.close()
@@ -686,11 +713,23 @@ async def _prepare_resume_upload(
     return filename, data, ext, text, truncated, sha256
 
 
+def _parse_kind(kind: str) -> str:
+    """校验资料类型（resume / jd），非法值返回 400。"""
+    try:
+        return resumes.validate_kind(kind)
+    except resumes.ResumeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/resumes")
-def list_resumes(user: CurrentUser) -> Dict[str, Any]:
-    """当前用户的已上传简历列表（含版本数与当前版本概要）。"""
+def list_resumes(
+    user: CurrentUser, kind: str = Query(default="resume", max_length=16)
+) -> Dict[str, Any]:
+    """当前用户指定类型（resume 简历 / jd 岗位描述）的已上传文档列表。"""
+    kind = _parse_kind(kind)
     return {
-        "resumes": store.list_resumes(user["id"]),
+        "kind": kind,
+        "resumes": store.list_resumes(user["id"], kind),
         "limits": {
             "max_bytes": config.max_resume_bytes(),
             "max_resumes": config.max_resumes_per_user(),
@@ -706,26 +745,30 @@ async def upload_resume(
     user: CurrentUser,
     file: Annotated[UploadFile, File()],
     name: Annotated[str, Form()] = "",
+    kind: Annotated[str, Form()] = "resume",
 ) -> Dict[str, Any]:
-    """上传简历文件：保留源文件 + 提取文本，作为新简历的第 1 版。"""
+    """上传简历或 JD 文件：保留源文件 + 提取文本，作为新文档的第 1 版。"""
     user_id = user["id"]
-    filename, data, ext, text, truncated, sha256 = await _prepare_resume_upload(file)
+    kind = _parse_kind(kind)
+    label = resumes.kind_label(kind)
+    filename, data, ext, text, truncated, sha256 = await _prepare_resume_upload(file, label)
     resume_id = uuid4().hex[:12]
     stored_path = resumes.build_stored_path(user_id, resume_id, 1, ext, sha256)
     try:
         await run_in_threadpool(resumes.write_original, stored_path, data)
     except resumes.ResumeError as exc:
         logger.error(
-            "简历源文件保存失败",
-            extra={"user_id": user_id, "resume_id": resume_id, "error": str(exc)},
+            f"{label}源文件保存失败",
+            extra={"user_id": user_id, "resume_id": resume_id, "kind": kind, "error": str(exc)},
         )
-        raise HTTPException(status_code=500, detail="简历文件保存失败，请稍后重试") from exc
+        raise HTTPException(status_code=500, detail="文件保存失败，请稍后重试") from exc
     display_name = (name or "").strip() or filename.rsplit(".", 1)[0] or filename
     try:
         detail = await run_in_threadpool(
             lambda: store.create_resume(
                 user_id,
                 display_name[:120],
+                kind=kind,
                 resume_id=resume_id,
                 filename=filename,
                 ext=ext,
@@ -743,14 +786,16 @@ async def upload_resume(
     except Exception:
         resumes.remove_resume_files(user_id, resume_id)
         logger.exception(
-            "简历入库失败", extra={"user_id": user_id, "resume_id": resume_id}
+            f"{label}入库失败",
+            extra={"user_id": user_id, "resume_id": resume_id, "kind": kind},
         )
-        raise HTTPException(status_code=500, detail="简历保存失败，请稍后重试") from None
+        raise HTTPException(status_code=500, detail="文件保存失败，请稍后重试") from None
     logger.info(
-        "简历已上传",
+        f"{label}已上传",
         extra={
             "user_id": user_id,
             "resume_id": resume_id,
+            "kind": kind,
             "ext": ext,
             "size_bytes": len(data),
             "text_chars": len(text),
@@ -804,15 +849,16 @@ async def upload_resume_version(
     if not current:
         await file.close()
         raise HTTPException(status_code=404, detail="简历不存在或已被删除")
+    label = resumes.kind_label(current.get("kind", "resume"))
     limit = config.max_resume_versions()
     if int(current["version_count"]) >= limit:
         await file.close()
         raise HTTPException(
             status_code=400,
-            detail=f"该简历最多保留 {limit} 个版本，如需继续更新请删除重建",
+            detail=f"该{label}最多保留 {limit} 个版本，如需继续更新请删除重建",
         )
     version = int(current["latest_version"]) + 1
-    filename, data, ext, text, truncated, sha256 = await _prepare_resume_upload(file)
+    filename, data, ext, text, truncated, sha256 = await _prepare_resume_upload(file, label)
     latest = current.get("latest") or {}
     if latest.get("sha256") == sha256:
         raise HTTPException(status_code=400, detail="新版本与最新版本内容相同，无需重复上传")
@@ -821,10 +867,10 @@ async def upload_resume_version(
         await run_in_threadpool(resumes.write_original, stored_path, data)
     except resumes.ResumeError as exc:
         logger.error(
-            "简历新版本源文件保存失败",
+            f"{label}新版本源文件保存失败",
             extra={"user_id": user_id, "resume_id": resume_id, "error": str(exc)},
         )
-        raise HTTPException(status_code=500, detail="简历文件保存失败，请稍后重试") from exc
+        raise HTTPException(status_code=500, detail="文件保存失败，请稍后重试") from exc
     try:
         detail = await run_in_threadpool(
             lambda: store.add_resume_version(
@@ -847,15 +893,15 @@ async def upload_resume_version(
     except Exception:
         await run_in_threadpool(resumes.remove_stored_file, stored_path)
         logger.exception(
-            "简历新版本入库失败",
+            f"{label}新版本入库失败",
             extra={"user_id": user_id, "resume_id": resume_id, "version": version},
         )
-        raise HTTPException(status_code=409, detail="简历版本已更新，请刷新后重试") from None
+        raise HTTPException(status_code=409, detail="版本已更新，请刷新后重试") from None
     if not detail:
         await run_in_threadpool(resumes.remove_stored_file, stored_path)
         raise HTTPException(status_code=404, detail="简历不存在或已被删除")
     logger.info(
-        "简历新版本已上传",
+        f"{label}新版本已上传",
         extra={
             "user_id": user_id,
             "resume_id": resume_id,

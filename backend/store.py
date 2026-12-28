@@ -34,6 +34,9 @@ _SESSION_FIELDS = {
     "resume_id",
     "resume_version",
     "resume_name",
+    "jd_id",
+    "jd_version",
+    "jd_name",
     "status",
     "current_index",
     "followup_count",
@@ -77,6 +80,9 @@ def _session_dict(row: SessionModel) -> Dict[str, Any]:
         "resume_id": row.resume_id or "",
         "resume_version": int(row.resume_version) if row.resume_version else None,
         "resume_name": row.resume_name or "",
+        "jd_id": row.jd_id or "",
+        "jd_version": int(row.jd_version) if row.jd_version else None,
+        "jd_name": row.jd_name or "",
         "status": row.status,
         "current_index": int(row.current_index),
         "followup_count": int(row.followup_count),
@@ -293,6 +299,9 @@ def create_session(data: Dict[str, Any], user_id: str) -> Dict[str, Any]:
         resume_id=data.get("resume_id") or None,
         resume_version=int(data["resume_version"]) if data.get("resume_version") else None,
         resume_name=data.get("resume_name") or None,
+        jd_id=data.get("jd_id") or None,
+        jd_version=int(data["jd_version"]) if data.get("jd_version") else None,
+        jd_name=data.get("jd_name") or None,
         status=data.get("status") or "created",
         current_index=0,
         followup_count=0,
@@ -533,6 +542,7 @@ def _resume_dict(row: ResumeModel, versions: List[ResumeVersionModel]) -> Dict[s
     latest = versions[-1] if versions else None
     return {
         "id": row.id,
+        "kind": row.kind or "resume",
         "name": row.name,
         "current_version": int(row.current_version),
         "latest_version": int(latest.version) if latest else 0,
@@ -558,12 +568,12 @@ def _load_versions(session: Session, resume_ids: List[str]) -> Dict[str, List[Re
     return grouped
 
 
-def list_resumes(user_id: str) -> List[Dict[str, Any]]:
-    """当前用户简历列表（按更新时间倒序），每项带当前版本与最新版概要。"""
+def list_resumes(user_id: str, kind: str = "resume") -> List[Dict[str, Any]]:
+    """当前用户指定类型（简历 / JD）的文档列表（按更新时间倒序），每项带版本概要。"""
     with _scope() as session:
         rows = session.scalars(
             select(ResumeModel)
-            .where(ResumeModel.user_id == user_id)
+            .where(ResumeModel.user_id == user_id, ResumeModel.kind == kind)
             .order_by(ResumeModel.updated_at.desc(), ResumeModel.id.desc())
         ).all()
         grouped = _load_versions(session, [row.id for row in rows])
@@ -624,6 +634,7 @@ def create_resume(
     user_id: str,
     name: str,
     *,
+    kind: str = "resume",
     resume_id: str = "",
     filename: str,
     ext: str,
@@ -634,25 +645,32 @@ def create_resume(
     text_content: str,
     truncated: bool,
 ) -> Dict[str, Any]:
-    """新建简历（第 1 版）；超出每用户简历数量上限时抛 ValueError。
+    """新建上传文档（简历 / JD 的第 1 版）；超出该类型数量上限时抛 ValueError。
 
-    ``resume_id`` 由调用方传入（与源文件存储目录一致），缺省时自动生成。
+    ``resume_id`` 由调用方传入（与源文件存储目录一致），缺省时自动生成；
+    ``kind`` 区分简历与 JD，数量上限按类型分别计数。
     """
     ts = now()
     resume_id = resume_id or uuid4().hex[:12]
+    label = "JD" if kind == "jd" else "简历"
     with _scope() as session:
         count = session.scalars(
-            select(func.count()).select_from(ResumeModel).where(ResumeModel.user_id == user_id)
+            select(func.count())
+            .select_from(ResumeModel)
+            .where(ResumeModel.user_id == user_id, ResumeModel.kind == kind)
         ).one()
         if int(count) >= config.max_resumes_per_user():
             raise ValueError(
-                f"简历数量已达上限（{config.max_resumes_per_user()} 份），请先删除不用的简历"
+                f"{label}数量已达上限（{config.max_resumes_per_user()} 份），请先删除不用的{label}"
             )
         session.add(
             ResumeModel(
                 id=resume_id,
                 user_id=user_id,
-                name=(name or "").strip()[:120] or filename[:120] or "未命名简历",
+                kind=kind,
+                name=(name or "").strip()[:120]
+                or filename[:120]
+                or ("未命名 JD" if kind == "jd" else "未命名简历"),
                 current_version=1,
                 created_at=ts,
                 updated_at=ts,
@@ -707,8 +725,9 @@ def add_resume_version(
         if int(version) != expected:
             raise ValueError("简历版本已更新，请刷新后重试")
         if len(versions) >= config.max_resume_versions():
+            label = "JD" if row.kind == "jd" else "简历"
             raise ValueError(
-                f"该简历最多保留 {config.max_resume_versions()} 个版本，如需继续更新请删除重建"
+                f"该{label}最多保留 {config.max_resume_versions()} 个版本，如需继续更新请删除重建"
             )
         ts = now()
         session.add(
@@ -747,7 +766,8 @@ def set_resume_current_version(
             )
         ).first()
         if exists is None:
-            raise ValueError("该简历版本不存在")
+            label = "JD" if row.kind == "jd" else "简历"
+            raise ValueError(f"该{label}版本不存在")
         if row.current_version != int(version):
             row.current_version = int(version)
             row.updated_at = now()

@@ -16,6 +16,7 @@ dependencies = [
     "cryptography>=42",
     "pypdf>=5.0",
     "python-multipart>=0.0.9",
+    "mcp>=1.0,<2.0",
 ]
 
 [dependency-groups]

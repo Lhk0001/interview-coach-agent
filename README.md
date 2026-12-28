@@ -10,8 +10,9 @@
 ## 功能特性（简单版）
 
 - **多用户账号与登录隔离**：注册 / 登录 / 退出 / 修改密码 / 注销账号（scrypt 加盐密码哈希 + HttpOnly Cookie 会话，支持 Bearer 令牌；注销时级联清理全部数据）；每个账号的面试记录、评估、报告与自定义 API Key 完全隔离，互不可见、互不可改
-- **面试配置**：8 个岗位预设 + 自定义岗位、级别、面试类型（技术面 / 行为面 / 综合面 / 压力面）、难度、题目数量（3~10），可选填简历与 JD
+- **面试配置**：8 个岗位预设 + 自定义岗位、级别、面试类型（技术面 / 行为面 / 综合面 / 压力面）、难度、题目数量（3~10），可选填简历与岗位 JD（粘贴文本或上传文件）
 - **简历文件上传与版本管理**：支持上传 PDF / DOCX / TXT / MD 简历，后台提取文本并注入出题上下文；源文件按版本原样留存（默认每份简历 10 个版本、每用户 10 份、单文件 5MB），可在「简历库」查看版本、下载源文件、设为当前版本、重命名或删除；新建面试可直接选择已上传的简历及版本，会话记录来源快照（删除简历后历史会话仍保留）
+- **岗位 JD 文件上传与版本管理**：与简历共用上传 / 解析 / 多版本 / 简历库能力，按类型（简历 / JD）分别计数与隔离；新建面试可选择已上传的 JD 及版本，服务端取该版本文本作为岗位要求（截断 6000 字）并记录来源快照，会话头部显示来源标签
 - **追问式面试**：每题最多 2 次针对性追问，回答充分则进入下一题
 - **流式输出**：面试官回复以 SSE 流式逐字输出（打字机效果），评估与追问实时呈现
 - **逐题评估**：0~100 分 + 五维度评分 + 亮点 / 不足 / 参考回答要点
@@ -43,7 +44,7 @@ interview-coach-agent/
 ├── backend/                    # FastAPI 后端
 │   ├── main.py                 # 路由 / 鉴权依赖 / 请求级 Key 中间件 / 错误映射 / 静态托管
 │   ├── auth.py                 # 登录令牌签发与撤销、HttpOnly Cookie、当前用户依赖
-│   ├── resumes.py              # 简历文件解析（PDF/DOCX/TXT/MD 提取文本）、源文件按版本留存与清理
+│   ├── resumes.py              # 简历 / JD 文件解析（PDF/DOCX/TXT/MD 提取文本）、源文件按版本留存与清理
 │   ├── security.py             # scrypt 密码哈希校验、随机令牌与哈希
 │   ├── agent.py                # InterviewAgent 状态机编排（所有操作按 user_id 校验归属）
 │   ├── prompts.py              # 人设、提示词模板、预设、Mock 题库
@@ -280,10 +281,10 @@ cd frontend; npm run build
 | `LOG_MAX_BYTES` / `LOG_BACKUP_COUNT` | `10485760` / `5` | 单文件轮转阈值与保留份数 |
 | `LLM_CONFIG_DIR` | `data/users` | 每用户自定义 Key 的存储目录（`<user_id>.json`，0600）；设为空串则仅存内存（Docker 中默认 `/app/data/users`） |
 | `COOKIE_SECURE` | `false` | 登录 Cookie 是否仅通过 HTTPS 发送；生产 HTTPS 部署请设为 `true` |
-| `RESUME_DIR` | `data/resumes` | 简历源文件留存目录（按 `<user_id>/<resume_id>/v<版本>-<sha256前12位>.<ext>` 存放）；设为空串关闭简历上传功能（Docker 中默认 `/app/data/resumes`） |
-| `MAX_RESUME_BYTES` | `5242880` | 单个简历文件大小上限（字节，最小 1024，默认 5MB） |
-| `MAX_RESUMES_PER_USER` | `10` | 每个用户最多保存的简历份数 |
-| `MAX_RESUME_VERSIONS` | `10` | 每份简历最多保留的历史版本数 |
+| `RESUME_DIR` | `data/resumes` | 简历 / JD 源文件留存目录（按 `<user_id>/<resume_id>/v<版本>-<sha256前12位>.<ext>` 存放）；设为空串关闭文件上传功能（Docker 中默认 `/app/data/resumes`） |
+| `MAX_RESUME_BYTES` | `5242880` | 单个上传文件（简历 / JD）大小上限（字节，最小 1024，默认 5MB） |
+| `MAX_RESUMES_PER_USER` | `10` | 每个用户最多保存的简历份数 / JD 份数（按类型分别计数） |
+| `MAX_RESUME_VERSIONS` | `10` | 每份简历 / JD 最多保留的历史版本数 |
 
 ## 日志与可观测性
 

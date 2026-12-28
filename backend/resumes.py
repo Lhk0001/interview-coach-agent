@@ -1,7 +1,8 @@
-"""简历文件：格式 / 大小校验、源文件留存与文本提取（PDF / DOCX / TXT / Markdown）。
+"""上传文档（简历 / 岗位 JD）：格式 / 大小校验、源文件留存与文本提取（PDF / DOCX / TXT / Markdown）。
 
+- 简历与 JD 共用 ``resumes`` / ``resume_versions`` 两张表，用 ``kind`` 区分（``resume`` / ``jd``）；
 - 源文件按 ``RESUME_DIR/<user_id>/<resume_id>/v<版本>-<sha前缀>.<扩展名>`` 原样留存，可随时下载；
-- 提取文本仅用于面试出题（写入简历版本记录，不写日志正文）；
+- 提取文本仅用于面试出题 / 结合岗位要求（写入版本记录，不写日志正文）；
 - 旧版 ``.doc`` 不支持（需转存为 ``.docx``）；扫描件 / 图片型 PDF 提取不到文字时给出明确提示。
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ from typing import List, Optional, Tuple
 from . import config
 
 ALLOWED_EXTENSIONS = ("pdf", "docx", "txt", "md")
+KINDS = ("resume", "jd")
 EXTENSION_MIME = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -34,7 +36,20 @@ _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
 class ResumeError(ValueError):
-    """简历校验 / 解析 / 存储失败；消息可直接展示给用户。"""
+    """上传文档校验 / 解析 / 存储失败；消息可直接展示给用户。"""
+
+
+def validate_kind(kind: str) -> str:
+    """校验资料类型（``resume`` 简历 / ``jd`` 岗位描述），非法值抛 ResumeError。"""
+    value = (kind or "resume").strip().lower()
+    if value not in KINDS:
+        raise ResumeError("不支持的资料类型，仅支持 resume（简历）或 jd（岗位 JD）")
+    return value
+
+
+def kind_label(kind: str) -> str:
+    """资料类型的中文称呼（用于提示与日志）。"""
+    return "JD" if kind == "jd" else "简历"
 
 
 # ------------------------------ 文件名与格式 ------------------------------
@@ -61,7 +76,7 @@ def resolve_ext(filename: str) -> str:
     if ext == "doc":
         raise ResumeError("暂不支持旧版 .doc 文件，请在 Word / WPS 中另存为 .docx 后再上传")
     if ext not in ALLOWED_EXTENSIONS:
-        raise ResumeError("仅支持 PDF、Word（.docx）、TXT、Markdown 简历文件")
+        raise ResumeError("仅支持 PDF、Word（.docx）、TXT、Markdown 文件")
     return ext
 
 
@@ -86,7 +101,7 @@ def _extract_pdf(data: bytes) -> str:
     try:
         from pypdf import PdfReader
     except ImportError as exc:  # pragma: no cover - 依赖缺失时的兜底
-        raise ResumeError("服务器缺少 PDF 解析组件，暂时无法读取 PDF 简历") from exc
+        raise ResumeError("服务器缺少 PDF 解析组件，暂时无法读取 PDF 文件") from exc
     try:
         reader = PdfReader(io.BytesIO(data))
         if getattr(reader, "is_encrypted", False):
@@ -192,7 +207,7 @@ def extract_text(filename: str, data: bytes) -> Tuple[str, str, bool]:
     if not text:
         if ext == "pdf":
             raise ResumeError(
-                "未从 PDF 中提取到文字，可能是扫描件或图片型 PDF；请上传文字版文件或直接粘贴简历文本"
+                "未从 PDF 中提取到文字，可能是扫描件或图片型 PDF；请上传文字版文件或直接粘贴文本"
             )
         raise ResumeError("未从文件中提取到有效文字，请检查文件内容")
     truncated = len(text) > MAX_TEXT_CHARS
@@ -205,10 +220,10 @@ def extract_text(filename: str, data: bytes) -> Tuple[str, str, bool]:
 
 
 def resume_root() -> Path:
-    """简历存储根目录；未配置 ``RESUME_DIR`` 时抛 ResumeError。"""
+    """上传文档存储根目录；未配置 ``RESUME_DIR`` 时抛 ResumeError。"""
     raw = config.resume_dir()
     if not raw:
-        raise ResumeError("服务器未配置简历存储目录（RESUME_DIR），暂时无法保存简历文件")
+        raise ResumeError("服务器未配置文件存储目录（RESUME_DIR），暂时无法保存上传文件")
     return Path(raw)
 
 
@@ -235,10 +250,10 @@ def write_original(rel_path: str, data: bytes) -> Path:
     """原子写入源文件（同目录临时文件 + 替换，权限 0600）；失败抛 ResumeError。"""
     target = _resolve_stored(rel_path)
     if target is None:
-        raise ResumeError("简历存储路径非法或未配置 RESUME_DIR")
+        raise ResumeError("文件存储路径非法或未配置 RESUME_DIR")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".resume.", suffix=".tmp", dir=str(target.parent))
+        fd, tmp_name = tempfile.mkstemp(prefix=".upload.", suffix=".tmp", dir=str(target.parent))
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
@@ -255,7 +270,7 @@ def write_original(rel_path: str, data: bytes) -> Path:
             pass
         return target
     except OSError as exc:
-        raise ResumeError(f"简历文件保存失败：{exc.strerror or exc}") from exc
+        raise ResumeError(f"文件保存失败：{exc.strerror or exc}") from exc
 
 
 def original_file(rel_path: str) -> Optional[Path]:
@@ -288,7 +303,7 @@ def remove_stored_file(rel_path: str) -> None:
 
 
 def remove_resume_files(user_id: str, resume_id: str) -> None:
-    """删除一份简历的全部版本源文件（删除整个简历目录）。"""
+    """删除一份上传文档（简历 / JD）的全部版本源文件（删除整个目录）。"""
     if not _USER_ID_PATTERN.match(user_id or "") or not _RESUME_ID_PATTERN.match(resume_id or ""):
         return
     raw = config.resume_dir()
@@ -298,7 +313,7 @@ def remove_resume_files(user_id: str, resume_id: str) -> None:
 
 
 def remove_user_files(user_id: str) -> None:
-    """删除某用户的全部简历源文件（注销账号时调用）。"""
+    """删除某用户的全部上传文档源文件（注销账号时调用）。"""
     if not _USER_ID_PATTERN.match(user_id or ""):
         return
     raw = config.resume_dir()

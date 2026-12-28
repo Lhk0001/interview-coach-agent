@@ -18,6 +18,10 @@ class SessionCreate(BaseModel):
     # 服务端会用该版本提取文本覆盖 resume_text，并记录来源快照。
     resume_id: str = Field(default="", max_length=32)
     resume_version: Optional[int] = Field(default=None, ge=1, le=1000)
+    # 选择已上传 JD 文件时传 jd_id（可选 jd_version，不传用当前版本）；
+    # 服务端会用该版本提取文本覆盖 jd_text（截断 6000 字），并记录来源快照。
+    jd_id: str = Field(default="", max_length=32)
+    jd_version: Optional[int] = Field(default=None, ge=1, le=1000)
 
 
 class ResumeRenameIn(BaseModel):

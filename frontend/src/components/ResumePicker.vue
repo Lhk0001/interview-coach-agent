@@ -6,13 +6,14 @@ import { AppButton, AppSelect } from '../ui'
 import ResumeLibraryModal from './ResumeLibraryModal.vue'
 
 /**
- * 简历选择器（新建面试用）：
- * 从已上传简历中挑选（默认取当前版本，可切换历史版本），也可直接上传新简历 / 上传新版本；
+ * 上传文件选择器（新建面试用，简历 / 岗位 JD 共用一个组件，由 kind 区分）：
+ * 从已上传文件中挑选（默认取当前版本，可切换历史版本），也可直接上传新文件 / 上传新版本；
  * 支持展开查看后台提取的文本。v-model 为 `{ id, version }`。
  */
 const props = defineProps({
   modelValue: { type: Object, default: () => ({ id: '', version: null }) },
   disabled: { type: Boolean, default: false },
+  kind: { type: String, default: 'resume' }, // 'resume' 简历 | 'jd' 岗位描述
 })
 const emit = defineEmits(['update:modelValue'])
 
@@ -44,6 +45,8 @@ const resumeId = computed(() => props.modelValue?.id || '')
 const resumeVersion = computed(() => props.modelValue?.version ?? null)
 const busy = computed(() => props.disabled || !!uploading.value)
 const selected = computed(() => resumes.value.find((item) => item.id === resumeId.value) || null)
+const docKind = computed(() => (props.kind === 'jd' ? 'jd' : 'resume'))
+const label = computed(() => (docKind.value === 'jd' ? 'JD' : '简历'))
 
 const acceptAttr = computed(() => limits.value.extensions.map((ext) => `.${ext}`).join(','))
 const extLabel = computed(() =>
@@ -52,7 +55,14 @@ const extLabel = computed(() =>
 const maxSizeLabel = computed(() => formatBytes(limits.value.max_bytes))
 
 const resumeOptions = computed(() => [
-  { value: NONE, label: '不使用简历', desc: '不引用已上传简历，可在下方粘贴简历文本' },
+  {
+    value: NONE,
+    label: docKind.value === 'jd' ? '不使用 JD' : '不使用简历',
+    desc:
+      docKind.value === 'jd'
+        ? '不引用已上传 JD，可在下方补充材料粘贴岗位描述'
+        : '不引用已上传简历，可在下方补充材料粘贴简历文本',
+  },
   ...resumes.value.map((item) => ({
     value: item.id,
     label: item.name,
@@ -100,11 +110,11 @@ function update(nextId, nextVersion) {
 async function loadResumes() {
   loadingList.value = true
   try {
-    const data = await api.listResumes()
+    const data = await api.listResumes(docKind.value)
     resumes.value = data.resumes || []
     if (data.limits) limits.value = { ...DEFAULT_LIMITS, ...data.limits }
   } catch (e) {
-    if (e.status !== 401) error.value = '简历列表加载失败，请刷新重试'
+    if (e.status !== 401) error.value = `${label.value}列表加载失败，请刷新重试`
   } finally {
     loadingList.value = false
   }
@@ -122,10 +132,10 @@ async function loadDetail(id) {
     detail.value = null
     if (e.status === 404) {
       update('', null)
-      notify('所选简历已不存在，请重新选择', 'error')
+      notify(`所选${label.value}已不存在，请重新选择`, 'error')
       await loadResumes()
     } else if (e.status !== 401) {
-      error.value = e.message || '简历读取失败'
+      error.value = e.message || `${label.value}读取失败`
     }
   } finally {
     loadingDetail.value = false
@@ -194,11 +204,11 @@ async function onFilePicked(event) {
     ? file.name.split('.').pop().toLowerCase()
     : ''
   if (!limits.value.extensions.includes(ext)) {
-    error.value = '仅支持 PDF、Word（.docx）、TXT、Markdown 简历文件'
+    error.value = '仅支持 PDF、Word（.docx）、TXT、Markdown 文件'
     return
   }
   if (file.size > limits.value.max_bytes) {
-    error.value = `简历文件不能超过 ${maxSizeLabel.value}`
+    error.value = `${label.value}文件不能超过 ${maxSizeLabel.value}`
     return
   }
   const mode = fileMode.value
@@ -214,7 +224,7 @@ async function onFilePicked(event) {
       update(updated.id, updated.current_version)
       notify(`已上传新版本 v${updated.current_version}，并设为当前版本`)
     } else {
-      const data = await api.uploadResume(file)
+      const data = await api.uploadResume(file, '', docKind.value)
       const created = data.resume
       await loadResumes()
       detail.value = created
@@ -273,22 +283,22 @@ onMounted(async () => {
       <AppSelect
         :model-value="resumeId"
         :options="resumeOptions"
-        :placeholder="loadingList ? '正在加载简历…' : '不使用简历'"
-        aria-label="选择已上传的简历"
+        :placeholder="loadingList ? `正在加载${label}…` : `不使用${label}`"
+        :aria-label="`选择已上传的${label}`"
         :disabled="busy || loadingList"
         @update:model-value="onResumeChange"
       />
       <AppButton variant="ghost" :disabled="busy" @click="pickFile('new')">
-        {{ uploading === 'new' ? '解析中…' : '上传简历' }}
+        {{ uploading === 'new' ? '解析中…' : `上传${label}` }}
       </AppButton>
     </div>
 
     <div class="resume-meta-row">
       <span class="form-hint">
-        支持 {{ extLabel }}，单个文件 ≤ {{ maxSizeLabel }}；简历源文件会保留，可随时下载与切换版本
+        支持 {{ extLabel }}，单个文件 ≤ {{ maxSizeLabel }}；{{ label }}源文件会保留，可随时下载与切换版本
       </span>
       <button type="button" class="link-btn" :disabled="busy" @click="libraryOpen = true">
-        简历库（{{ resumes.length }}）
+        {{ label }}库（{{ resumes.length }}）
       </button>
     </div>
 
@@ -337,7 +347,7 @@ onMounted(async () => {
           <AppSelect
             :model-value="versionValue"
             :options="versionOptions"
-            aria-label="简历版本"
+            :aria-label="`${label}版本`"
             :disabled="busy"
             @update:model-value="onVersionChange"
           />
@@ -373,6 +383,7 @@ onMounted(async () => {
 
     <ResumeLibraryModal
       v-if="libraryOpen"
+      :kind="docKind"
       @close="libraryOpen = false"
       @changed="onLibraryChanged"
     />

@@ -85,6 +85,10 @@ class SessionModel(Base):
     resume_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     resume_version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     resume_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    # 岗位 JD 来源快照：引用哪份已上传 JD 的哪个版本（JD 删除后仍保留文件名 / 版本号与文本）
+    jd_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    jd_version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    jd_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="created")
     current_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     followup_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -93,7 +97,7 @@ class SessionModel(Base):
 
 
 class ResumeModel(Base):
-    """候选人简历：一份简历可有多个文件版本，current_version 指明当前使用哪一版。"""
+    """候选人上传的文档：简历（kind=resume）或岗位 JD（kind=jd），可有多个文件版本。"""
 
     __tablename__ = "resumes"
     __table_args__ = MYSQL_TABLE_ARGS
@@ -105,6 +109,7 @@ class ResumeModel(Base):
         nullable=False,
         index=True,
     )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="resume")
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     current_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
@@ -112,7 +117,7 @@ class ResumeModel(Base):
 
 
 class ResumeVersionModel(Base):
-    """简历版本：保留每次上传的源文件（stored_path）与提取后的文本（不可变）。"""
+    """简历 / JD 版本：保留每次上传的源文件（stored_path）与提取后的文本（不可变）。"""
 
     __tablename__ = "resume_versions"
     __table_args__ = (

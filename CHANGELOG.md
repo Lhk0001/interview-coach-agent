@@ -20,6 +20,12 @@
   - 新增环境变量 `RESUME_DIR`（默认 `data/resumes`，空串关闭简历功能）、`MAX_RESUME_BYTES`（默认 5MB）、`MAX_RESUMES_PER_USER`（默认 10）、`MAX_RESUME_VERSIONS`（默认 10）；Docker / 生产编排默认 `/app/data/resumes` 落在 `app-data` 卷
   - 启动时为托管前端静态资源显式注册 `.js/.mjs/.css/.svg/.json/.woff2` MIME，避免 Windows 注册表把 `.js` 识别为 `text/plain` 导致 ES Module 加载失败
   - 测试：新增 `tests/test_resumes.py`（PDF/DOCX/TXT 提取、多版本留存与切换、下载源文件、会话引用所选版本、删除简历后快照保留、用户隔离 404、重命名/删除清理、校验错误、数量与版本上限无孤儿文件、未登录 401、注销清理目录）
+- **岗位 JD 文件上传与版本管理**（复用 `backend/resumes.py`，补完 P1-1）：
+  - 上传接口支持区分类型：`POST /api/resumes` 新增表单字段 `kind`（`resume` 默认 / `jd`），`GET /api/resumes?kind=jd` 按类型列出，非法 `kind` 返回 `400`
+  - `resumes` 表新增 `kind` 列（旧库启动时自动 `ADD COLUMN` 补列并默认 `resume`，历史简历不受影响）；简历与 JD 的数量上限按类型分别计数（共用 `MAX_RESUMES_PER_USER` / `MAX_RESUME_VERSIONS`）
+  - `sessions` 新增 `jd_id` / `jd_version` / `jd_name` 快照列；`POST /api/sessions` 新增 `jd_id` / `jd_version`：服务端取所选 JD 版本提取文本覆盖 `jd_text`（截断 6000 字）并记录来源快照，JD 删除后历史会话仍保留快照与文本；简历 / JD 类型不匹配（拿 JD 当简历用）统一返回 `404`
+  - 前端：`ResumePicker.vue` / `ResumeLibraryModal.vue` 增加 `kind` 属性复用于简历与 JD（上传、多版本、查看提取文本、重命名、删除、下载）；新建面试新增「岗位 JD」行，选中 JD 时隐藏手贴 JD 文本框；会话头部显示「JD：文件名 · vN」来源标签；`api.js` 的 `listResumes(kind)` / `uploadResume(file, name, kind)` 支持类型
+  - 测试：新增 `tests/test_jd_upload.py`（JD 上传与按类型列表隔离、会话引用所选 JD 版本与 6000 字截断、删除 JD 后快照保留、跨类型引用 404、非法 kind 400、按类型计数上限不产生孤儿文件、用户隔离 404、未登录 401）
 - 登录 / 注册按 IP 限流（默认 10 次/分钟，`AUTH_RATE_LIMIT_PER_MINUTE=0` 关闭；超限返回 429），防止 scrypt 被暴力请求打满 CPU
 - 新增 `scripts/loadtest.py` 压测脚本（`health` / `api` / `stream` 三种模式）
 - 生产编排默认 2 个 uvicorn worker（`APP_WORKERS` 可调）；`.env.production.example` 增加并发与性能可选项

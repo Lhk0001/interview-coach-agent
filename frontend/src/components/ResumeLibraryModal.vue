@@ -5,11 +5,15 @@ import { confirmAction, notify, promptAction } from '../ui/feedback'
 import { AppButton } from '../ui'
 
 /**
- * 简历库管理弹窗：查看每份简历的全部版本、下载任意版本的原始源文件、
+ * 简历 / JD 库管理弹窗（由 kind 区分）：查看每份文档的全部版本、下载任意版本的原始源文件、
  * 切换当前版本、上传新版本、重命名与删除。
  */
+const props = defineProps({
+  kind: { type: String, default: 'resume' }, // 'resume' 简历 | 'jd' 岗位描述
+})
 const emit = defineEmits(['close', 'changed'])
 
+const label = computed(() => (props.kind === 'jd' ? 'JD' : '简历'))
 const resumes = ref([])
 const limits = ref({ max_bytes: 5 * 1024 * 1024, extensions: ['pdf', 'docx', 'txt', 'md'] })
 const loading = ref(true)
@@ -31,12 +35,12 @@ function formatBytes(size) {
 
 async function reload() {
   try {
-    const data = await api.listResumes()
+    const data = await api.listResumes(props.kind)
     resumes.value = data.resumes || []
     if (data.limits) limits.value = { ...limits.value, ...data.limits }
     error.value = ''
   } catch (e) {
-    if (e.status !== 401) error.value = e.message || '简历库加载失败，请重试'
+    if (e.status !== 401) error.value = e.message || `${label.value}库加载失败，请重试`
   } finally {
     loading.value = false
   }
@@ -49,17 +53,17 @@ function notifyChanged() {
 async function onRename(item) {
   if (busy.value) return
   const result = await promptAction({
-    title: '重命名简历',
-    message: '名称用于在新建面试时区分不同简历，不影响已上传的源文件。',
+    title: `重命名${label.value}`,
+    message: `名称用于在新建面试时区分不同${label.value}，不影响已上传的源文件。`,
     fields: [
       {
         name: 'name',
-        label: '简历名称',
+        label: `${label.value}名称`,
         value: item.name,
         maxlength: 60,
         required: true,
-        requiredMessage: '简历名称不能为空',
-        placeholder: '例如：后端开发-张三',
+        requiredMessage: `${label.value}名称不能为空`,
+        placeholder: props.kind === 'jd' ? '例如：后端开发-JD' : '例如：后端开发-张三',
       },
     ],
     confirmText: '保存名称',
@@ -69,7 +73,7 @@ async function onRename(item) {
   try {
     await api.renameResume(item.id, result.name.trim())
     await reload()
-    notify('简历已重命名')
+    notify(`${label.value}已重命名`)
     notifyChanged()
   } catch (e) {
     if (e.status !== 401) notify(e.message || '重命名失败', 'error', 5000)
@@ -81,9 +85,9 @@ async function onRename(item) {
 async function onDelete(item) {
   if (busy.value) return
   const ok = await confirmAction({
-    title: '删除这份简历？',
+    title: `删除这份${label.value}？`,
     message: `《${item.name}》的 ${item.version_count} 个版本源文件与提取文本将一并删除，不可恢复；已创建的面试记录不受影响。`,
-    confirmText: '删除简历',
+    confirmText: `删除${label.value}`,
     tone: 'danger',
   })
   if (!ok) return
@@ -91,7 +95,7 @@ async function onDelete(item) {
   try {
     await api.deleteResume(item.id)
     await reload()
-    notify('简历已删除')
+    notify(`${label.value}已删除`)
     notifyChanged()
   } catch (e) {
     if (e.status !== 401) notify(e.message || '删除失败', 'error', 5000)
@@ -129,11 +133,11 @@ async function onFilePicked(event) {
   if (!file || !resumeId) return
   const ext = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : ''
   if (!limits.value.extensions.includes(ext)) {
-    notify('仅支持 PDF、Word（.docx）、TXT、Markdown 简历文件', 'error', 5000)
+    notify('仅支持 PDF、Word（.docx）、TXT、Markdown 文件', 'error', 5000)
     return
   }
   if (file.size > limits.value.max_bytes) {
-    notify(`简历文件不能超过 ${formatBytes(limits.value.max_bytes)}`, 'error', 5000)
+    notify(`${label.value}文件不能超过 ${formatBytes(limits.value.max_bytes)}`, 'error', 5000)
     return
   }
   uploadingId.value = resumeId
@@ -165,8 +169,10 @@ onMounted(reload)
       <div class="modal-card resume-library-card">
         <div class="modal-head">
           <div>
-            <h3 id="resume-library-title">简历库</h3>
-            <p class="muted">每份简历保留全部历史版本的源文件，可随时下载、切换当前版本或上传新版本</p>
+            <h3 id="resume-library-title">{{ label }}库</h3>
+            <p class="muted">
+              每份{{ label }}保留全部历史版本的源文件，可随时下载、切换当前版本或上传新版本
+            </p>
           </div>
           <button
             type="button"
@@ -183,9 +189,9 @@ onMounted(reload)
 
         <div class="modal-body">
           <p v-if="error" class="form-error">{{ error }}</p>
-          <p v-if="loading" class="library-empty">正在加载简历库…</p>
+          <p v-if="loading" class="library-empty">正在加载{{ label }}库…</p>
           <p v-else-if="!resumes.length" class="library-empty">
-            还没有上传过简历。关闭本窗口后，在「简历」一栏点击「上传简历」即可上传
+            还没有上传过{{ label }}。关闭本窗口后，在「{{ label }}」一栏点击「上传{{ label }}」即可上传
             PDF / DOCX / TXT / MD 文件。
           </p>
           <ul v-else class="library-list">
@@ -256,7 +262,7 @@ onMounted(reload)
                   :disabled="busy"
                   @click="onDelete(item)"
                 >
-                  删除简历
+                  删除{{ label }}
                 </AppButton>
               </div>
             </li>
